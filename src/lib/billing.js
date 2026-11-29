@@ -2,9 +2,9 @@
 const crypto = require("crypto");
 
 const PLAN = {
-  amountPaise: Number(process.env.PRO_PRICE_PAISE) || 49900,   // Rs 499
-  listPricePaise: Number(process.env.PRO_LIST_PRICE_PAISE) || 99900,   // Rs 999, shown struck out (display only)
-  days: Number(process.env.PRO_DAYS) || 30,
+  amountPaise: Number(process.env.PRO_PRICE_PAISE) || 9900,   // Rs 99 every month (auto-pay)
+  listPricePaise: Number(process.env.PRO_LIST_PRICE_PAISE) || 100000,   // Rs 1,000, shown struck out (display only)
+  days: Number(process.env.PRO_DAYS) || 30,                  // access each monthly payment adds
   currency: "INR",
 };
 
@@ -25,7 +25,9 @@ const hmac = (secret, data) => crypto.createHmac("sha256", secret).update(data).
 
 // Checkout returns razorpay_signature = HMAC_SHA256(order_id + "|" + payment_id, key_secret)
 const verifyCheckout = (secret, orderId, paymentId, signature) => !!secret && !!orderId && !!paymentId && safeEqual(hmac(secret, `${orderId}|${paymentId}`), signature);
+// Auto-pay checkout returns razorpay_signature = HMAC_SHA256(payment_id + "|" + subscription_id, key_secret)
+const verifySubscription = (secret, paymentId, subscriptionId, signature) => !!secret && !!paymentId && !!subscriptionId && safeEqual(hmac(secret, `${paymentId}|${subscriptionId}`), signature);
 // Webhooks: X-Razorpay-Signature = HMAC_SHA256(raw body, webhook_secret)
 const verifyWebhook = (secret, rawBody, signature) => !!secret && !!rawBody && safeEqual(hmac(secret, rawBody), signature);
 
-module.exports = { PLAN, isPro, extendExpiry, verifyCheckout, verifyWebhook, hmac };
+module.exports = { PLAN, isPro, extendExpiry, verifyCheckout, verifySubscription, verifyWebhook, hmac };

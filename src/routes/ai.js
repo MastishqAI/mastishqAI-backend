@@ -6,9 +6,9 @@ const { generateQuiz, tutorReply, aiEnabled } = require("../lib/ai");
 const { awardXp } = require("../lib/xp");
 const { consume, refund, limitMessage, snapshot } = require("../lib/usage");
 
-async function takeUnit(req, res, key) {
-  const u = await consume(req.user, key);
-  if (!u.ok) { res.status(429).json({ success: false, limitReached: key, message: limitMessage(key, u.limit) }); return false; }
+async function takeUnit(req, res, key, units = 1) {
+  const u = await consume(req.user, key, units);
+  if (!u.ok) { res.status(429).json({ success: false, limitReached: key, message: limitMessage(key, u) }); return false; }
   return true;
 }
 
@@ -88,9 +88,9 @@ router.post("/quizzes", wrap(async (req, res) => {
   const count = Math.min(Math.max(parseInt(req.body.count, 10) || 5, 1), 15);
   const difficulty = ["easy", "medium", "hard"].includes(req.body.difficulty) ? req.body.difficulty : "medium";
 
-  if (!(await takeUnit(req, res, "quiz"))) return;
+  if (!(await takeUnit(req, res, "questions", count))) return;
   const { questions, ai, error } = await generateQuiz({ topic, count, difficulty, context: req.body.context, meter: { userId: req.user.id, feature: "quiz" } });
-  if (!questions.length) { await refund(req.user, "quiz"); return res.status(502).json({ success: false, message: "We couldn't generate a reliable quiz just now. Please try again." }); }
+  if (!questions.length) { await refund(req.user, "questions", count); return res.status(502).json({ success: false, message: "We couldn't generate a reliable quiz just now. Please try again." }); }
   const quiz = await Quiz.create({
     ownerId: req.user.id, title: `${topic} (${difficulty})`, topic, difficulty, source: "ai", questions,
   });

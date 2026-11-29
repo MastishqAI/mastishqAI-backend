@@ -1,48 +1,97 @@
+// Pro is a monthly subscription paid by auto-pay (Razorpay Subscriptions: UPI AutoPay or card mandate).
+// Flow: /subscribe -> Razorpay Checkout -> /verify-subscription, then every month Razorpay charges and tells us by webhook.
 const router = require("express").Router();
 const { User, Payment } = require("../models");
-const { auth, wrap } = require("../middleware");
-const { PLAN, isPro, extendExpiry, verifyCheckout, verifyWebhook } = require("../lib/billing");
+const { auth, wrap, forgetUser } = require("../middleware");
+const { PLAN, isPro, extendExpiry, verifyCheckout, verifySubscription, verifyWebhook } = require("../lib/billing");
+const { LIMITS } = require("../lib/usage");
+const { patchFor, canSubscribe, autopayOn } = require("../lib/subscription");
+const rzp = require("../lib/razorpay");
 
-const keyId = () => (process.env.RAZORPAY_KEY_ID || "").trim();
-const keySecret = () => (process.env.RAZORPAY_KEY_SECRET || "").trim();
-const configured = () => !!(keyId() && keySecret());
+const { configured, keyId, keySecret } = rzp;
 
-async function razorpay(path, body) {
-  const r = await fetch(`https://api.razorpay.com/v1${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: "Basic " + Buffer.from(`${keyId()}:${keySecret()}`).toString("base64") },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
-  });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) { const e = new Error(data?.error?.description || "Payment provider error"); e.status = 502; throw e; }
-  return data;
+// Credit one subscription payment exactly once (checkout verify and the webhook can both arrive for the same payment).
+async function creditCharge(userId, payment) {
+  let existing;
+  try {
+    existing = await Payment.findOneAndUpdate(
+      { paymentId: payment.id },
+      { $setOnInsert: { userId, orderId: `sub_${payment.id}`, paymentId: payment.id, amount: payment.amount || PLAN.amountPaise, currency: payment.currency || PLAN.currency, days: PLAN.days, status: "paid", paidAt: new Date() } },
+      { upsert: true, new: false },
+    );
+  } catch (e) { if (e.code === 11000) return false; throw e; }       // inserted at the same moment by the other path
+  if (existing) return false;                                         // already credited
+  const u = await User.findById(userId).select("planExpiresAt");
+  await User.updateOne({ _id: userId }, { $set: { plan: "pro", planExpiresAt: extendExpiry(u?.planExpiresAt, PLAN.days) } });
+  forgetUser(userId);
+  return true;
 }
 
-// Credit a paid order exactly once (checkout verify and the webhook can both arrive).
+// Credit a paid one-time order exactly once (older passes; checkout verify and the webhook can both arrive).
 async function creditOrder(orderId, paymentId) {
   const pay = await Payment.findOneAndUpdate(
     { orderId, status: { $ne: "paid" } },
     { $set: { status: "paid", paymentId, paidAt: new Date() } },
     { new: true },
   );
-  if (!pay) return false;                       // unknown order, or already credited
+  if (!pay) return false;
   const u = await User.findById(pay.userId).select("planExpiresAt");
   await User.updateOne({ _id: pay.userId }, { $set: { plan: "pro", planExpiresAt: extendExpiry(u?.planExpiresAt, pay.days) } });
   return true;
 }
 
-// what the upgrade card needs; the key ID is public, the secret never leaves the server
-router.get("/config", (_req, res) => res.json({ success: true, enabled: configured(), keyId: configured() ? keyId() : null, amount: PLAN.amountPaise / 100, listAmount: PLAN.listPricePaise / 100, currency: PLAN.currency, days: PLAN.days }));
-
-router.get("/status", auth, wrap(async (req, res) => {
-  const u = await User.findById(req.user.id).select("plan planExpiresAt").lean();
-  res.json({ success: true, plan: isPro(u) ? "pro" : "free", planExpiresAt: isPro(u) ? u.planExpiresAt : null });
+// what the upgrade screens need; the key ID is public, the secret never leaves the server
+router.get("/config", (_req, res) => res.json({
+  success: true, enabled: configured(), keyId: configured() ? keyId() : null,
+  amount: PLAN.amountPaise / 100, listAmount: PLAN.listPricePaise / 100, currency: PLAN.currency, days: PLAN.days, interval: "month", autopay: true,
+  limits: { free: { ...LIMITS.free }, pro: { ...LIMITS.pro } },
 }));
 
+router.get("/status", auth, wrap(async (req, res) => {
+  const u = await User.findById(req.user.id).select("plan planExpiresAt autopay subscriptionStatus autopayCancelledAt").lean();
+  res.json({ success: true, plan: isPro(u) ? "pro" : "free", planExpiresAt: isPro(u) ? u.planExpiresAt : null, autopay: autopayOn(u), subscriptionStatus: u?.subscriptionStatus || null });
+}));
+
+// ---- monthly auto-pay ----
+router.post("/subscribe", auth, wrap(async (req, res) => {
+  if (!configured()) return res.status(503).json({ success: false, message: "Payments are not available yet." });
+  const u = await User.findById(req.user.id).select("autopay subscriptionStatus");
+  if (!canSubscribe(u)) return res.status(409).json({ success: false, message: "Auto-pay is already on for your account." });
+  const planId = await rzp.ensurePlan(PLAN.amountPaise);
+  const sub = await rzp.createSubscription(planId, req.user.id);
+  await User.updateOne({ _id: req.user.id }, { $set: { subscriptionId: sub.id, subscriptionStatus: "created", autopay: false }, $unset: { autopayCancelledAt: 1 } });
+  res.json({ success: true, subscriptionId: sub.id, keyId: keyId(), amount: PLAN.amountPaise, currency: PLAN.currency });
+}));
+
+// called by the browser after Razorpay Checkout succeeds; the signature proves Razorpay (not the user) says the first payment went through
+router.post("/verify-subscription", auth, wrap(async (req, res) => {
+  const { razorpay_payment_id: paymentId, razorpay_subscription_id: subId, razorpay_signature: sig } = req.body || {};
+  if (!verifySubscription(keySecret(), paymentId, subId, sig)) return res.status(400).json({ success: false, message: "Payment could not be verified." });
+  const u = await User.findOne({ _id: req.user.id, subscriptionId: subId }).select("_id").lean();
+  if (!u) return res.status(404).json({ success: false, message: "Subscription not found." });
+  let amount = PLAN.amountPaise;
+  try { const p = await rzp.fetchPayment(paymentId); if (p?.amount) amount = p.amount; } catch { /* the signature already proves it; use the plan price */ }
+  await creditCharge(req.user.id, { id: paymentId, amount, currency: PLAN.currency });
+  await User.updateOne({ _id: req.user.id }, { $set: { subscriptionStatus: "active", autopay: true } });
+  const fresh = await User.findById(req.user.id).select("plan planExpiresAt autopay").lean();
+  res.json({ success: true, plan: isPro(fresh) ? "pro" : "free", planExpiresAt: fresh?.planExpiresAt, autopay: !!fresh?.autopay });
+}));
+
+// stop future charges; Pro stays until the month already paid for ends
+router.post("/cancel-subscription", auth, wrap(async (req, res) => {
+  const u = await User.findById(req.user.id).select("subscriptionId autopay subscriptionStatus");
+  if (!u?.subscriptionId || !autopayOn(u)) return res.status(400).json({ success: false, message: "Auto-pay is not on for your account." });
+  if (!configured()) return res.status(503).json({ success: false, message: "Payments are not available right now. Please try again later." });
+  await rzp.cancelAtCycleEnd(u.subscriptionId);
+  await User.updateOne({ _id: u._id }, { $set: { autopay: false, autopayCancelledAt: new Date() } });
+  const fresh = await User.findById(u._id).select("plan planExpiresAt").lean();
+  res.json({ success: true, planExpiresAt: isPro(fresh) ? fresh.planExpiresAt : null });
+}));
+
+// ---- one-time orders (older passes) ----
 router.post("/order", auth, wrap(async (req, res) => {
   if (!configured()) return res.status(503).json({ success: false, message: "Payments are not available yet." });
-  const order = await razorpay("/orders", {
+  const order = await rzp.call("POST", "/orders", {
     amount: PLAN.amountPaise, currency: PLAN.currency,
     receipt: `pro_${String(req.user.id).slice(-8)}_${Date.now().toString(36)}`,
     notes: { userId: String(req.user.id), plan: "pro" },
@@ -51,7 +100,6 @@ router.post("/order", auth, wrap(async (req, res) => {
   res.json({ success: true, orderId: order.id, amount: PLAN.amountPaise, currency: PLAN.currency, keyId: keyId() });
 }));
 
-// called by the browser after Razorpay Checkout succeeds; the signature proves Razorpay (not the user) says it was paid
 router.post("/verify", auth, wrap(async (req, res) => {
   const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: sig } = req.body || {};
   if (!verifyCheckout(keySecret(), orderId, paymentId, sig)) return res.status(400).json({ success: false, message: "Payment could not be verified." });
@@ -62,14 +110,25 @@ router.post("/verify", auth, wrap(async (req, res) => {
   res.json({ success: true, plan: isPro(u) ? "pro" : "free", planExpiresAt: u?.planExpiresAt });
 }));
 
-// safety net if the browser closed before /verify: set the webhook URL in the Razorpay dashboard and RAZORPAY_WEBHOOK_SECRET
+// Razorpay tells us about every monthly charge and about stopped subscriptions: set the webhook URL in the Razorpay dashboard,
+// turn on the subscription.* and payment.captured events, and set RAZORPAY_WEBHOOK_SECRET.
 router.post("/webhook", wrap(async (req, res) => {
   const secret = (process.env.RAZORPAY_WEBHOOK_SECRET || "").trim();
   const raw = Buffer.isBuffer(req.body) ? req.body : null;
   if (!verifyWebhook(secret, raw, req.headers["x-razorpay-signature"])) return res.status(400).json({ success: false });
   let ev; try { ev = JSON.parse(raw.toString("utf8")); } catch { return res.status(400).json({ success: false }); }
   const p = ev?.payload?.payment?.entity;
-  if ((ev.event === "payment.captured" || ev.event === "order.paid") && p?.order_id && p?.id) {
+  const s = ev?.payload?.subscription?.entity;
+
+  if (typeof ev.event === "string" && ev.event.startsWith("subscription.") && s?.id) {
+    // find the learner by the subscription we created for them (the id is unguessable and the webhook is signed)
+    const user = await User.findOne({ subscriptionId: s.id }).select("autopayCancelledAt");
+    if (user) {
+      if (ev.event === "subscription.charged" && p?.id) await creditCharge(user._id, p);
+      const patch = patchFor(ev.event, user);
+      if (patch) { await User.updateOne({ _id: user._id }, { $set: patch }); forgetUser(user._id); }
+    }
+  } else if ((ev.event === "payment.captured" || ev.event === "order.paid") && p?.order_id && p?.id) {
     const pay = await Payment.findOne({ orderId: p.order_id }).lean();
     if (pay && p.amount === pay.amount) await creditOrder(p.order_id, p.id);   // amount must match what we asked for
   }
@@ -77,3 +136,4 @@ router.post("/webhook", wrap(async (req, res) => {
 }));
 
 module.exports = router;
+module.exports.creditCharge = creditCharge;

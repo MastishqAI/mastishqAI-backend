@@ -6,7 +6,7 @@ const { auth, wrap } = require("../middleware");
 const { cleanProfile, planInfo, newReferralCode, scrub } = require("../lib/profile");
 const { lookupPincode } = require("../lib/pincode");
 const { sniff } = require("../lib/material");
-const { LIMITS, PRO_MULT } = require("../lib/usage");
+const { LIMITS } = require("../lib/usage");
 const { BONUS, MAX_REWARDED } = require("../lib/referral");
 const { PLAN } = require("../lib/billing");
 const storage = require("../lib/storage");
@@ -26,13 +26,16 @@ async function referralCode(user) {
 const view = async (user) => {
   const paid = await Payment.findOne({ userId: user._id, status: "paid" }).sort("-paidAt").lean();
   const plan = planInfo(user, paid?.paidAt, Date.now(), paid?.days || PLAN.days);
-  const mult = plan.active ? PRO_MULT : 1;
+  const mine = plan.active ? LIMITS.pro : LIMITS.free;
   return {
     name: user.name, email: user.email, phone: user.phone || "", className: user.className || "", school: user.school || "",
     district: user.district || "", state: user.state || "", pincode: user.pincode || "", country: user.country || "India",
     picture: user.picture || null, signIn: user.googleId ? "google" : "email", hasPassword: !!user.passwordHash, role: user.role,
     goalName: user.goalName || "", goalText: user.goalText || "", subjects: user.subjects || [],
-    plan: { ...plan, limits: { quiz: LIMITS.quiz * mult, chat: LIMITS.chat * mult } },
+    plan: {
+      ...plan, limits: { questions: mine.questions, chat: mine.chat, search: mine.search, upload: mine.upload }, proLimits: { ...LIMITS.pro },
+      autopay: !!user.autopay, subscriptionStatus: user.subscriptionStatus || null, priceInr: PLAN.amountPaise / 100,
+    },
     invite: { code: await referralCode(user), bonusChats: user.bonusChats || 0, reward: BONUS },
   };
 };

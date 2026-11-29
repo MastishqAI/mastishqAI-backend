@@ -35,6 +35,71 @@ const User = model("User", new Schema({
   referralRewarded: { type: Boolean, default: false },
   referralRewardsGiven: { type: Number, default: 0 },
   bonusChats: { type: Number, default: 0 },
+  status: { type: String, enum: ["active", "suspended"], default: "active", index: true },   // set from the admin panel
+  suspendedAt: Date,
+  suspendReason: String,
+  adminRoleId: { type: ObjectId, ref: "AdminRole" },     // admins without one are Super Admins (full access)
+  // Pro is a monthly Razorpay subscription (auto-pay). planExpiresAt is how far the paid months reach.
+  subscriptionId: String,
+  subscriptionStatus: String,                            // created | authenticated | active | pending | halted | cancelled | completed | paused
+  autopay: { type: Boolean, default: false },            // false once the learner cancels: Pro then ends at planExpiresAt
+  autopayCancelledAt: Date,
+}, { timestamps: true }));
+
+// custom admin roles: which actions on which modules (see lib/permissions.js)
+const AdminRole = model("AdminRole", new Schema({
+  name: { type: String, required: true, unique: true },
+  description: String,
+  system: { type: Boolean, default: false },              // built-in template, cannot be edited or deleted
+  permissions: { type: Schema.Types.Mixed, default: {} }, // { questions: ["view","edit"], ... }
+  maskPii: { type: Boolean, default: true },
+  createdBy: { type: ObjectId, ref: "User" },
+}, { timestamps: true }));
+
+// a one-time link the Super Admin sends; the person signs in with Google and gets the role
+const AdminInvite = model("AdminInvite", new Schema({
+  email: { type: String, lowercase: true, index: true },
+  roleId: { type: ObjectId, ref: "AdminRole" },
+  tokenHash: { type: String, unique: true },
+  invitedBy: { type: ObjectId, ref: "User" },
+  expiresAt: Date,
+  acceptedAt: Date,
+  revokedAt: Date,
+}, { timestamps: true }));
+
+// platform settings edited from the admin panel (price, AI limits, subjects, owner...)
+const Setting = model("Setting", new Schema({
+  key: { type: String, unique: true },
+  value: Schema.Types.Mixed,
+  updatedBy: { type: ObjectId, ref: "User" },
+}, { timestamps: true }));
+
+// questions curated by admins (written by hand, imported from CSV, or saved from a reported question)
+const BankQuestion = model("BankQuestion", new Schema({
+  text: { type: String, required: true },
+  options: [String],
+  correctIndex: Number,
+  explanation: String,
+  subject: { type: String, index: true },
+  topic: String,
+  difficulty: { type: String, enum: ["easy", "medium", "hard"], default: "medium" },
+  language: { type: String, default: "en" },
+  source: { type: String, enum: ["ai", "expert", "import"], default: "expert" },
+  status: { type: String, enum: ["draft", "in_review", "live", "rejected"], default: "draft", index: true },
+  createdBy: { type: ObjectId, ref: "User" },
+  reviewedBy: { type: ObjectId, ref: "User" },
+}, { timestamps: true }));
+
+// every change made from the admin panel is recorded here (who, what, to whom)
+const AuditLog = model("AuditLog", new Schema({
+  actorId: { type: ObjectId, ref: "User", index: true },
+  actorName: String,
+  action: { type: String, index: true },          // e.g. learner.suspend
+  targetType: String,
+  targetId: String,
+  targetLabel: String,
+  detail: Schema.Types.Mixed,
+  ip: String,
 }, { timestamps: true }));
 
 // one row per Razorpay order; paymentId is unique so a payment can never be credited twice
@@ -45,8 +110,12 @@ const Payment = model("Payment", new Schema({
   amount: Number,
   currency: { type: String, default: "INR" },
   days: Number,
-  status: { type: String, enum: ["created", "paid", "failed"], default: "created" },
+  status: { type: String, enum: ["created", "paid", "failed", "refunded"], default: "created" },
   paidAt: Date,
+  refundId: String,
+  refundedAt: Date,
+  refundedBy: { type: ObjectId, ref: "User" },
+  refundReason: String,
 }, { timestamps: true }));
 
 const Goal = model("Goal", new Schema({ name: String, description: String, order: Number }));
@@ -209,7 +278,10 @@ const Feedback = model("Feedback", new Schema({
   answer: String,        // the AI reply that was rated / reported
   answerKey: String,     // hash of the reply, so one answer gets one rating per learner
   note: String,
-  status: { type: String, default: "new" },
+  status: { type: String, default: "new" },       // new | resolved
+  resolvedBy: { type: ObjectId, ref: "User" },
+  resolvedAt: Date,
+  resolution: String,
 }, { timestamps: true }));
 
 // "Help & Support" queries raised from the app (attachments are stored on disk, never served publicly)
@@ -238,7 +310,8 @@ const UsageLog = model("UsageLog", usageSchema);
 const quotaSchema = new Schema({
   userId: { type: ObjectId, ref: "User" },
   day: String,                    // YYYY-MM-DD in Indian time
-  quiz: { type: Number, default: 0 },
+  quiz: { type: Number, default: 0 },              // older counter (quizzes started), no longer limited
+  questions: { type: Number, default: 0 },         // quiz questions generated today
   chat: { type: Number, default: 0 },
   search: { type: Number, default: 0 },
   upload: { type: Number, default: 0 },          // files and scans read (was missing, so this limit never counted)
@@ -267,6 +340,7 @@ const Chunk = model("Chunk", new Schema({
 
 module.exports = {
   UsageLog, AiQuota, Payment, Material, Chunk,
+  AuditLog, AdminRole, AdminInvite, Setting, BankQuestion,
   SupportTicket,
   Feedback,
   RefreshToken,

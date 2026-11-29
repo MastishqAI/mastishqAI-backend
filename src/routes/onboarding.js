@@ -3,13 +3,7 @@ const { User, Goal } = require("../models");
 const { auth, wrap } = require("../middleware");
 const { lookupPincode } = require("../lib/pincode");
 
-const SUBJECTS = [
-  "Mathematics", "Physics", "Chemistry", "Biology", "English", "Hindi",
-  "History", "Geography", "Political Science", "Economics", "Accountancy",
-  "Computer Science", "Business Studies", "Environmental Science", "Sanskrit",
-  "Psychology", "Sociology", "Physical Education", "Art & Design", "Music",
-  "Statistics", "Legal Studies", "Entrepreneurship", "Information Practices",
-];
+const { getSubjects } = require("../lib/settings");   // the list is editable from the admin panel
 
 router.use(auth);
 
@@ -17,7 +11,7 @@ router.get("/goals", wrap(async (_req, res) => {
   res.json({ success: true, goals: await Goal.find().sort("order") });
 }));
 
-router.get("/subjects", wrap(async (_req, res) => res.json({ success: true, subjects: SUBJECTS })));
+router.get("/subjects", wrap(async (_req, res) => res.json({ success: true, subjects: await getSubjects() })));
 
 // City / state / country come from the pincode (India Post), never typed by the learner
 router.get("/pincode/:pin", wrap(async (req, res) => {

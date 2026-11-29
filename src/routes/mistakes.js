@@ -40,7 +40,7 @@ router.post("/:id/similar", wrap(async (req, res) => {
   const m = await Mistake.findOne({ _id: req.params.id, userId: req.user.id });
   if (!m) return res.status(404).json({ success: false, message: "Mistake not found" });
   const unit = await consume(req.user, "chat");
-  if (!unit.ok) return res.status(429).json({ success: false, limitReached: "chat", message: limitMessage("chat", unit.limit) });
+  if (!unit.ok) return res.status(429).json({ success: false, limitReached: "chat", message: limitMessage("chat", unit) });
   const q = await similarQuestion(m, { userId: req.user.id, feature: "similar" });
   if (!q) await refund(req.user, "chat");
   if (!q) return res.status(502).json({ success: false, message: "Could not generate a question, try again" });

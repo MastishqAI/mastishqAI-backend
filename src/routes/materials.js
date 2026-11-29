@@ -6,7 +6,8 @@ const { Material, Chunk } = require("../models");
 const { auth, wrap } = require("../middleware");
 const { consume, refund, limitMessage } = require("../lib/usage");
 const { chunkText, clean, sniff, looksLikeRefusal } = require("../lib/material");
-const { transcribeImage, transcribePdf, analyzeMaterial, aiEnabled } = require("../lib/ai");
+const { transcribeImage, analyzeMaterial, aiEnabled } = require("../lib/ai");
+const { renderPdfPages } = require("../lib/pdfpages");
 const storage = require("../lib/storage");
 
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -14,6 +15,22 @@ const MAX_PDF_PAGES = 40;
 const MAX_FILES_PER_USER = 30;    // kept files per learner; delete one to add another
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { files: 1, fileSize: MAX_BYTES } });
+
+// Read page pictures with the vision model, three at a time. A page the model refuses to read (it answers with an apology) is left out.
+async function readPages(pages, meter, limit = 3) {
+  const out = new Array(pages.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < pages.length) {
+      const i = next++;
+      let t = "";
+      try { t = clean(await transcribeImage(pages[i].dataUrl, meter)); } catch (e) { console.warn(`page ${pages[i].n} could not be read:`, e.message); }
+      out[i] = { n: pages[i].n, text: t && !looksLikeRefusal(t) ? t : "" };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, pages.length) }, worker));
+  return out;
+}
 
 // Text from the file. PDFs with a text layer are read directly (free); scans and photos go to the vision model.
 async function readFile(buf, kind, filename, meter) {
@@ -24,9 +41,15 @@ async function readFile(buf, kind, filename, meter) {
       const r = await pdf(buf, { max: MAX_PDF_PAGES });
       text = clean(r.text); pages = r.numpages || 0;
     } catch (e) { console.warn("pdf text layer unreadable, falling back to vision:", e.message); }
-    if (text.length < Math.max(80, (pages || 1) * 60)) {                 // looks scanned
+    if (text.length < Math.max(80, (pages || 1) * 60)) {                 // looks scanned: no text layer, so read the page pictures
       if (pages > MAX_PDF_PAGES) { const e = new Error(`That PDF has ${pages} pages. Please upload up to ${MAX_PDF_PAGES} pages at a time.`); e.status = 400; throw e; }
-      text = clean(await transcribePdf(buf, filename, meter));
+      let shots;
+      try { shots = await renderPdfPages(buf, { maxPages: MAX_PDF_PAGES }); }
+      catch (e) { console.error("pdf page render failed:", e.message); const err = new Error("We couldn't open that PDF. Try saving it again or upload it as photos (JPG or PNG)."); err.status = 422; throw err; }
+      if (shots.total > MAX_PDF_PAGES) { const e = new Error(`That PDF has ${shots.total} pages. Please upload up to ${MAX_PDF_PAGES} pages at a time.`); e.status = 400; throw e; }
+      const parts = await readPages(shots.pages, meter);
+      text = clean(parts.map((p) => p.text).filter(Boolean).join("\n\n"));
+      pages = shots.total;
     }
     return { text, pages: Math.min(pages || 1, MAX_PDF_PAGES) };
   }
@@ -55,7 +78,7 @@ router.post("/", (req, res, next) => upload.single("file")(req, res, (err) => {
   if (await Material.countDocuments({ userId: req.user.id }) >= MAX_FILES_PER_USER) return res.status(400).json({ success: false, message: `You can keep up to ${MAX_FILES_PER_USER} files. Delete one to add another.` });
 
   const u = await consume(req.user, "upload");
-  if (!u.ok) return res.status(429).json({ success: false, limitReached: "upload", message: limitMessage("upload", u.limit) });
+  if (!u.ok) return res.status(429).json({ success: false, limitReached: "upload", message: limitMessage("upload", u) });
 
   const name = (path.basename(String(f.originalname || "scan")).replace(/[^\w .()-]/g, "").slice(0, 80) || "scan") ;
   let read;

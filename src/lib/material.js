@@ -54,7 +54,19 @@ function sniff(buf) {
   return null;
 }
 
-// When the vision model can't read a page it replies with an apology instead of text; never store that as study material.
-const looksLikeRefusal = (t = "") => t.trim().length < 160 && /^(i'?m sorry|sorry|i (can'?t|cannot|am unable|'m unable)|unable to)/i.test(t.trim());
+// When the vision model can't read a page it replies with an apology instead of text ("I'm sorry, but I cannot transcribe ...",
+// "I'm here to help! However, I cannot view ..."); never store that as study material. Real page text is not short and apologetic.
+const REFUSALS = [
+  /^(?:i'?m sorry|sorry|i apologi[sz]e)\b[^.!?]{0,120}\b(?:can'?t|cannot|unable|not able|couldn'?t)\b/i,     // "I'm sorry, but I cannot transcribe ..."
+  /^i'?m here to help[!.]?\s*however/i,                                                                     // "I'm here to help! However, I cannot view ..."
+  /^(?:unable to|as an ai)\b/i,
+  /\bi (?:cannot|can'?t|am unable to|'?m unable to|am not able to|'?m not able to) (?:view|see|read|transcribe|access|process|analy[sz]e|open)\b/i,
+];
+const looksLikeRefusal = (t = "") => {
+  const s = t.trim().replace(/[’‘]/g, "'");
+  if (!s) return true;
+  if (s.length >= 600) return false;
+  return REFUSALS.some((re) => re.test(re === REFUSALS[3] ? s.slice(0, 240) : s));
+};
 
 module.exports = { looksLikeRefusal, MAX_CHARS, CHUNK, OVERLAP, clean, chunkText, cosine, pickChunks, sniff };

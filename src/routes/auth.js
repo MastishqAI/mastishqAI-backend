@@ -15,6 +15,8 @@ async function referrerFor(code, email) {
   return r && r.email !== String(email || "").toLowerCase() ? r._id : undefined;
 }
 
+const SUSPENDED = { success: false, code: "suspended", message: "This account has been suspended. Please contact support." };
+
 const publicUser = (u) => ({
   id: u._id, name: u.name, firstName: u.firstName, lastName: u.lastName, email: u.email, role: u.role,
   onboarded: u.onboarded, goalName: u.goalName, phone: u.phone,
@@ -49,6 +51,7 @@ router.post("/google", wrap(async (req, res) => {
   } else if (user.googleId !== p.sub) {
     return res.status(401).json({ success: false, message: "This email is linked to a different Google account." });
   }
+  if (user.status === "suspended") return res.status(403).json(SUSPENDED);
   await issueRefresh(req, res, user);
   res.json({ success: true, token: sign(user), user: publicUser(user), isNew: !user.onboarded });
 }));
@@ -75,6 +78,7 @@ router.post("/login", wrap(async (req, res) => {
   const user = await User.findOne({ email: (email || "").toLowerCase() });
   if (!user || !(await bcrypt.compare(password || "", user.passwordHash || "")))
     return res.status(401).json({ success: false, message: "Invalid email or password" });
+  if (user.status === "suspended") return res.status(403).json(SUSPENDED);
   await issueRefresh(req, res, user);
   res.json({ success: true, token: sign(user), user: publicUser(user) });
 }));
@@ -94,7 +98,7 @@ router.post("/refresh", wrap(async (req, res) => {
     return res.json({ success: true, authenticated: false });
   }
   const user = await User.findById(row.userId);
-  if (!user) { clearCookie(res); return res.json({ success: true, authenticated: false }); }
+  if (!user || user.status === "suspended") { clearCookie(res); return res.json({ success: true, authenticated: false }); }
   const next = await issueRefresh(req, res, user, row.family);
   row.revokedAt = new Date();
   row.replacedBy = next.hash;

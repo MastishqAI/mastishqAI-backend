@@ -34,49 +34,68 @@ function record(meter, model, usage, searches = 0) {
   }).catch((e) => console.error("usage log failed:", e.message));
 }
 
-// ---- daily limits (per learner, per day in Indian time). Set 0 to switch a limit off. ----
+// ---- daily limits (per learner, per day in Indian time). Free and Pro each have their own numbers, set by an admin in Settings. ----
+// 0 means "not included in this plan". The defaults below apply until an admin saves different numbers.
 const LIMITS = {
-  quiz: Number(process.env.AI_LIMIT_QUIZ ?? 20),      // quizzes / diagnostics generated per day
-  chat: Number(process.env.AI_LIMIT_CHAT ?? 60),      // AI tutor / Ask why / similar-question messages per day
-  search: Number(process.env.AI_LIMIT_SEARCH ?? 15),  // answers that use paid web search per day
-  upload: Number(process.env.AI_LIMIT_UPLOAD ?? 10),  // study files / scans read per day (each is an OpenAI read)
+  free: {
+    questions: Number(process.env.AI_LIMIT_QUESTIONS ?? 20),  // quiz questions generated per day (an easy quiz is 10, medium 20, hard 40)
+    chat: Number(process.env.AI_LIMIT_CHAT ?? 10),            // AI tutor / Ask why / similar-question messages per day
+    search: Number(process.env.AI_LIMIT_SEARCH ?? 0),         // answers that use paid web search per day
+    upload: Number(process.env.AI_LIMIT_UPLOAD ?? 1),         // study files / scans read per day (each is an OpenAI read)
+  },
+  pro: {
+    questions: Number(process.env.PRO_LIMIT_QUESTIONS ?? 60),
+    chat: Number(process.env.PRO_LIMIT_CHAT ?? 30),
+    search: Number(process.env.PRO_LIMIT_SEARCH ?? 0),
+    upload: Number(process.env.PRO_LIMIT_UPLOAD ?? 3),
+  },
 };
-// Pro learners get a higher daily allowance (PRO_LIMIT_MULTIPLIER, default 3x)
-const PRO_MULT = Number(process.env.PRO_LIMIT_MULTIPLIER) || 3;
+const KEYS = ["questions", "chat", "search", "upload"];
+const limitFor = (key, pro) => Number((pro ? LIMITS.pro : LIMITS.free)[key]) || 0;
 const dayKey = (now = Date.now()) => new Date(now + 5.5 * 3600e3).toISOString().slice(0, 10);
 
-// Take one unit. Counts first, then checks, so two requests at once can't both slip past the limit.
-async function consume(user, key, now = Date.now()) {
-  let limit = LIMITS[key];
-  if (!limit || user?.role === "admin") return { ok: true, limit };
+// Take `units` of today's allowance (1 chat, 20 questions...). Counts first, then checks, so two requests at once can't both slip past the limit.
+async function consume(user, key, units = 1, now = Date.now()) {
+  if (user?.role === "admin") {                  // admins are never blocked, but their use is still counted so the Usage box and the AI cost cards are right
+    const doc = await AiQuota.findOneAndUpdate({ userId: user.id, day: dayKey(now) }, { $inc: { [key]: units } }, { upsert: true, new: true }).catch(() => null);
+    return { ok: true, limit: null, used: doc?.[key] ?? units };
+  }
   const u = await User.findById(user.id).select("plan planExpiresAt").lean();
-  if (isPro(u, now)) limit = limit * PRO_MULT;
+  const limit = limitFor(key, isPro(u, now));
+  if (limit <= 0) return { ok: false, limit: 0, used: 0, remaining: 0, units };
   const where = { userId: user.id, day: dayKey(now) };
-  const doc = await AiQuota.findOneAndUpdate(where, { $inc: { [key]: 1 } }, { upsert: true, new: true });
+  const doc = await AiQuota.findOneAndUpdate(where, { $inc: { [key]: units } }, { upsert: true, new: true });
   if (doc[key] > limit) {
-    await AiQuota.updateOne(where, { $inc: { [key]: -1 } });
-    if (key === "chat") {                       // bonus chats from inviting friends
+    const before = doc[key] - units;
+    await AiQuota.updateOne(where, { $inc: { [key]: -units } });
+    if (key === "chat" && units === 1) {              // bonus chats from inviting friends
       const b = await User.findOneAndUpdate({ _id: user.id, bonusChats: { $gt: 0 } }, { $inc: { bonusChats: -1 } });
       if (b) return { ok: true, limit, used: limit, bonus: true };
     }
-    return { ok: false, limit, used: limit };
+    return { ok: false, limit, used: Math.min(before, limit), remaining: Math.max(0, limit - before), units };
   }
-  return { ok: true, limit, used: doc[key] };
+  return { ok: true, limit, used: doc[key], remaining: limit - doc[key] };
 }
-// give a unit back (for example when generation failed and the learner got nothing)
-const refund = (user, key) => (LIMITS[key] && user?.role !== "admin" ? AiQuota.updateOne({ userId: user.id, day: dayKey() }, { $inc: { [key]: -1 } }).catch(() => {}) : Promise.resolve());
+// give units back (for example when generation failed and the learner got nothing)
+const refund = (user, key, units = 1) => AiQuota.updateOne({ userId: user.id, day: dayKey() }, { $inc: { [key]: -units } }).catch(() => {});
 
-const WHAT = { quiz: ["AI quiz", "AI quizzes"], chat: ["AI message", "AI messages"], search: ["answer with web sources", "answers with web sources"], upload: ["file or scan", "files and scans"] };
-const limitMessage = (key, limit) => `You've used today's limit of ${limit} ${WHAT[key][limit === 1 ? 0 : 1]}. It resets at midnight (India time).`;
+const WHAT = { questions: ["question", "questions"], chat: ["AI message", "AI messages"], search: ["answer with web sources", "answers with web sources"], upload: ["file or scan", "files and scans"] };
+function limitMessage(key, r) {
+  const o = typeof r === "number" ? { limit: r } : r || {};
+  const name = WHAT[key][o.limit === 1 ? 0 : 1];
+  if (!o.limit) return `${WHAT[key][1][0].toUpperCase()}${WHAT[key][1].slice(1)} are not included in your plan.`;
+  if (key === "questions" && o.units > 1 && o.remaining > 0) return `This quiz needs ${o.units} questions but you only have ${o.remaining} left today (daily limit ${o.limit}). It resets at midnight (India time).`;
+  return `You've used today's limit of ${o.limit} ${name}. It resets at midnight (India time).`;
+}
 
-// What the learner has used today against their limits (the "Usage" box in Ask AI)
+// What the learner has used today against their limits (the "Usage" box)
 async function snapshot(user) {
   const u = await User.findById(user.id).select("plan planExpiresAt bonusChats role").lean();
   const pro = isPro(u);
-  const mult = pro ? PRO_MULT : 1;
   const doc = (await AiQuota.findOne({ userId: user.id, day: dayKey() }).lean()) || {};
-  const row = (k) => ({ used: Math.min(doc[k] || 0, LIMITS[k] * mult), limit: LIMITS[k] ? LIMITS[k] * mult : null });
-  return { pro, quiz: row("quiz"), chat: row("chat"), upload: row("upload"), bonusChats: u?.bonusChats || 0, unlimited: u?.role === "admin" };
+  const unlimited = u?.role === "admin";               // admin accounts have no daily limits, but their use is shown
+  const row = (k) => { const limit = unlimited ? 0 : limitFor(k, pro); return { used: unlimited ? doc[k] || 0 : Math.min(doc[k] || 0, limit), limit }; };
+  return { pro, questions: row("questions"), chat: row("chat"), search: row("search"), upload: row("upload"), bonusChats: u?.bonusChats || 0, unlimited };
 }
 
-module.exports = { snapshot, PRICES, LIMITS, PRO_MULT, estimateCost, tokensOf, record, dayKey, consume, refund, limitMessage };
+module.exports = { snapshot, PRICES, LIMITS, KEYS, limitFor, estimateCost, tokensOf, record, dayKey, consume, refund, limitMessage };

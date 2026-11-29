@@ -4,7 +4,7 @@ This puts the **new** app on its own addresses and leaves your old live backend 
 
 | What | Address |
 |---|---|
-| Website | `https://app.mastishq.ai` |
+| Website | `https://mastishq.ai` (`www.` and `app.` redirect here) |
 | API (same server) | `https://app.mastishq.ai/api/...` and `https://api-new.mastishq.ai` |
 | Database | MongoDB Atlas |
 | Server | one Ubuntu 24.04 EC2 machine in Mumbai (`ap-south-1`) |
@@ -109,12 +109,18 @@ It runs the tests, builds the site, uploads, installs, restarts the API and chec
 
 ## 7. Finish setup
 
-* **Google sign-in:** Google Cloud → Credentials → your Web client → **Authorized JavaScript origins** → add `https://app.mastishq.ai`.
+* **Google sign-in:** Google Cloud → Credentials → your Web client → **Authorized JavaScript origins** → add `https://mastishq.ai` (keep `https://app.mastishq.ai` too while it redirects).
 * **First teacher/admin:** sign up normally at the site, then on the server:
   ```bash
   sudo bash -c 'set -a; . /etc/mastishq/api.env; set +a; cd /opt/mastishq/backend && node src/set-role.js you@example.com admin'
   ```
   (Public sign-up always creates students. Never run the demo `seed` in production; it refuses to.)
+* **Monthly auto-pay (Razorpay Subscriptions):** Pro is charged every month by auto-pay. In the Razorpay dashboard:
+  1. Use **live** keys in `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` on the server. Plans are created automatically the first time someone subscribes at a price, and test and live modes keep separate plans.
+  2. Make sure **Subscriptions** is enabled for the account (and UPI AutoPay / card mandates if you want them).
+  3. Add a webhook to `https://<your site>/api/payments/webhook` with a secret, put it in `RAZORPAY_WEBHOOK_SECRET`, and tick these events: `subscription.authenticated`, `subscription.activated`, `subscription.charged`, `subscription.pending`, `subscription.halted`, `subscription.cancelled`, `subscription.completed`, `subscription.paused`, `subscription.resumed`, `payment.captured`.
+  4. Test the whole flow in Razorpay **test mode** with a test card/UPI before going live: subscribe, check Pro turns on, cancel, check it stays until the end of the month.
+  The monthly price and the free and Pro daily limits are set from the admin console (Settings). A price change applies to new subscriptions only.
 
 ## 8. Check it works
 

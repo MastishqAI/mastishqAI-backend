@@ -57,6 +57,8 @@ app.use("/api/support", require("./routes/support"));
 app.use("/api/payments", require("./routes/payments"));
 app.use("/api/materials", require("./routes/materials"));
 app.use("/api/profile", require("./routes/profile"));
+app.use("/api/admin-invite", rateLimit({ windowMs: 15 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false, message: { success: false, message: "Too many attempts, please try again later." } }), require("./routes/adminInvite"));
+app.use("/api/admin", rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false, message: { success: false, message: "Too many requests, please slow down." } }), require("./routes/admin"));
 
 app.use((_req, res) => res.status(404).json({ success: false, message: "Route not found" }));
 app.use(errorHandler);
@@ -65,8 +67,9 @@ const PORT = process.env.PORT || 4000;
 
 mongoose
   .connect(process.env.MONGODB_URI)
-  .then(() => {
+  .then(async () => {
     console.log("MongoDB connected");
+    await require("./lib/settings").loadAll().catch((e) => console.error("settings not loaded:", e.message));   // price / limits changed from the admin panel
     const server = app.listen(PORT, () => console.log(`API listening on port ${PORT} (${isProd ? "production" : "development"})`));
     // finish in-flight requests, then exit (systemd sends SIGTERM on restart/stop)
     const stop = () => server.close(() => mongoose.connection.close(false).finally(() => process.exit(0)));

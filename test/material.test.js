@@ -56,4 +56,15 @@ test("a vision-model apology is not treated as page text", () => {
   assert.equal(looksLikeRefusal("Sorry, I cannot read this."), true);
   assert.equal(looksLikeRefusal("Sorry for the delay, the Zorblat River is 842 km long and flows through Kandor. ".repeat(4)), false);
   assert.equal(looksLikeRefusal("Photosynthesis converts light into chemical energy."), false);
+  assert.equal(looksLikeRefusal(""), true);
+});
+
+test("the apologies the model gave for scanned PDFs are caught, even though they are longer than 160 characters", () => {
+  const a = "I'm sorry, but I cannot transcribe the text from the document as it contains images and no text could be parsed from it. If you need assistance with specific information or a summary, please let me know!";
+  const b = "I’m here to help! However, I cannot view or transcribe the contents of the document you provided. If you have specific questions or topics you'd like me to review, please share them, and I'll be happy to assist!";
+  assert.ok(a.length > 160 && b.length > 160);
+  assert.equal(looksLikeRefusal(a), true);
+  assert.equal(looksLikeRefusal(b), true);
+  // a real ticket page must still be kept
+  assert.equal(looksLikeRefusal("PNR 4521896532  Train 12951 MUMBAI RAJDHANI  Date 02-Jan-2026  From BPL To NDLS  Class 3A  Passenger 1 ANKUR MISHRA 24 M  Berth B2 31 LB  Fare 2145.00"), false);
 });

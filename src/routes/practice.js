@@ -11,9 +11,9 @@ const { awardXp, levelInfo } = require("../lib/xp");
 const { consume, refund, limitMessage } = require("../lib/usage");
 
 // 429 helper: take one unit of today's limit or answer the request with a friendly message
-async function takeUnit(req, res, key) {
-  const u = await consume(req.user, key);
-  if (!u.ok) { res.status(429).json({ success: false, limitReached: key, message: limitMessage(key, u.limit) }); return false; }
+async function takeUnit(req, res, key, units = 1) {
+  const u = await consume(req.user, key, units);
+  if (!u.ok) { res.status(429).json({ success: false, limitReached: key, message: limitMessage(key, u) }); return false; }
   return true;
 }
 
@@ -105,7 +105,7 @@ router.post("/:id/stages/:stage/start", wrap(async (req, res) => {
     if (!ctx) return res.status(409).json({ success: false, message: "Your uploaded files are no longer available. Please upload them again and start a new practice." });
     material = ctx.text;
   }
-  if (!(await takeUnit(req, res, "quiz"))) return;
+  if (!(await takeUnit(req, res, "questions", cfg.q))) return;
   const user = await User.findById(req.user.id).select("goalName");
   const prior = await StageAttempt.find({ practiceId: p._id }).select("questions.text").limit(5).lean();
   const avoid = prior.flatMap((a) => a.questions.map((q) => q.text));
@@ -113,7 +113,7 @@ router.post("/:id/stages/:stage/start", wrap(async (req, res) => {
     topic: p.topic, description: p.description, difficulty: req.params.stage,
     count: cfg.q, exam: user?.goalName || "", avoid, meter, material,
   });
-  if (!gen.questions.length) await refund(req.user, "quiz");
+  if (!gen.questions.length) await refund(req.user, "questions", cfg.q);
   if (!gen.questions.length) return res.status(502).json({ success: false, message: "We couldn't generate a reliable quiz just now. Please try again in a moment." });
   if (!p.subject) { p.subject = gen.subject; }
   const attempt = await StageAttempt.create({
@@ -396,9 +396,9 @@ router.post("/diagnostic/start", wrap(async (req, res) => {
   });
   const resume = await StageAttempt.findOne({ practiceId: p._id, status: "in_progress" });
   if (resume) return res.json({ success: true, attempt: attemptView(resume) });
-  if (!(await takeUnit(req, res, "quiz"))) return;
+  if (!(await takeUnit(req, res, "questions", STAGES.diagnostic.q))) return;
   const gen = await generateQuestions({ topic: p.topic, description: p.description, difficulty: "diagnostic", count: STAGES.diagnostic.q, exam: user?.goalName || "", meter: { userId: req.user.id, feature: "quiz" } });
-  if (!gen.questions.length) await refund(req.user, "quiz");
+  if (!gen.questions.length) await refund(req.user, "questions", STAGES.diagnostic.q);
   if (!gen.questions.length) return res.status(502).json({ success: false, message: "We couldn't generate the diagnostic just now. Please try again in a moment." });
   p.subject = gen.subject; await p.save();
   const attempt = await StageAttempt.create({
