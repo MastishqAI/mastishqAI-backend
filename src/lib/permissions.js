@@ -6,15 +6,15 @@ const ACTIONS = ["view", "create", "edit", "delete", "approve", "export"];
 const M = (group, key, label, desc, actions, extra = {}) => ({ group, key, label, desc, actions, ...extra });
 const MODULES = [
   M("Overview", "dashboard", "Dashboard", "Platform KPIs, growth and attention queues", ["view"]),
-  M("Learners", "learners", "Learner profiles", "Profile, progress and streaks; suspend and reinstate", ["view", "edit", "export"]),
+  M("Learners", "learners", "Learner profiles", "Profile, progress and streaks; suspend, reinstate, change plan, delete (a second admin approves)", ["view", "edit", "delete", "approve", "export"]),
   M("Learners", "learner_pii", "Learner contact details (PII)", "Unmasked email and phone number", ["view"]),
   M("Learners", "subscriptions", "Subscriptions", "Plans, payments and refunds", ["view", "edit", "export"]),
-  M("Learners", "referrals", "Referrals", "Invite codes and rewards", ["view", "export"]),
+  M("Learners", "referrals", "Referrals", "Invite codes, reward rules and fraud checks", ["view", "edit", "export"]),
   M("Content", "questions", "Question bank", "Questions, answers, tags and difficulty", ["view", "create", "edit", "delete", "approve", "export"]),
   M("Content", "subjects", "Subjects", "Subjects learners pick at onboarding", ["view", "create", "edit", "delete"]),
   M("AI & Trust", "ai_settings", "Mastishq AI", "Usage, cost and daily limits", ["view", "edit"]),
   M("AI & Trust", "reports", "Reports & flagged answers", "Learner reports on questions and AI answers", ["view", "approve"]),
-  M("Engagement", "gamification", "Gamification", "Points, levels, badges and leaderboard", ["view"]),
+  M("Engagement", "gamification", "Gamification", "Points rules, badges and leaderboard; changes go live on Publish", ["view", "edit"]),
   M("Administration", "roles", "Roles & permissions", "Locked: only the Super Admin can manage roles", ["view", "create", "edit", "delete"], { locked: true }),
   M("Administration", "admin_team", "Admin team", "Invite, change role and deactivate admins", ["view", "create", "edit", "delete"], { locked: true }),
   M("Administration", "audit", "Audit log", "Every admin action, read-only", ["view", "export"]),

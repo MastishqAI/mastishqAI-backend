@@ -1,13 +1,18 @@
 // Admin panel API. Everything here needs a signed-in admin; every change is written to the audit log.
 const router = require("express").Router();
 const mongoose = require("mongoose");
-const { User, UserStats, XpEvent, Payment, UsageLog, Feedback, SupportTicket, Conversation, AuditLog, RefreshToken, StageAttempt } = require("../models");
+const { User, UserStats, XpEvent, Payment, UsageLog, AiQuota, Feedback, SupportTicket, Conversation, AuditLog, RefreshToken, StageAttempt, DataRequest } = require("../models");
 const { auth, requireRole, wrap, forgetUser, need } = require("../middleware");
 const { allows } = require("../lib/permissions");
 const { revokeAllFor } = require("../lib/session");
-const { levelInfo } = require("../lib/xp");
+const { levelInfo, LEVELS, LEVEL_NAMES } = require("../lib/xp");
+const crypto = require("crypto");
+const { toXls } = require("../lib/csv");
+const suspension = require("../lib/suspension");
+const { dayKey } = require("../lib/usage");
+const { flags } = require("../lib/flags");
 const { PLAN } = require("../lib/billing");
-const { BONUS, MAX_REWARDED } = require("../lib/referral");
+const { BONUS, MAX_REWARDED, HOLD_HOURS, ipsOf } = require("../lib/referral");
 const { audit } = require("../lib/audit");
 const { inr, pctChange, paging, suspendProblem, escapeRegex, dayStartIST, usdToInr, dailyBudgetInr, maskEmail, maskPhone } = require("../lib/admin");
 
@@ -25,6 +30,7 @@ const sum = (rows, key = "n") => (rows[0] ? rows[0][key] || 0 : 0);
 
 // "Active" = used the app in the last 14 days; "new" = has not finished setting up
 function statusOf(u, lastActive) {
+  if (u.deletionRequestedAt) return "deletion";
   if (u.status === "suspended") return "suspended";
   if (!u.onboarded) return "new";
   if (!lastActive || Date.now() - new Date(lastActive).getTime() > 14 * DAY) return "inactive";
@@ -42,7 +48,7 @@ router.get("/overview", need("dashboard"), wrap(async (req, res) => {
   const students = { role: "student" };
 
   const [total, joined, joinedBefore, pro, activeToday, paidNow, paidBefore, openReports, openTickets, flaggedToday,
-    convosToday, aiToday, rated, weeklySignups, weeklyActive, byExam, audits, newest] = await Promise.all([
+    convosToday, aiToday, rated, weeklySignups, weeklyActive, byExam, audits, newest, avgMsRow, genRow] = await Promise.all([
     User.countDocuments(students),
     User.countDocuments({ ...students, createdAt: { $gte: since } }),
     User.countDocuments({ ...students, createdAt: { $gte: before, $lt: since } }),
@@ -63,6 +69,8 @@ router.get("/overview", need("dashboard"), wrap(async (req, res) => {
     User.aggregate([{ $match: { ...students, goalName: { $nin: [null, ""] } } }, { $group: { _id: "$goalName", n: { $sum: 1 } } }, { $sort: { n: -1 } }, { $limit: 6 }]),
     AuditLog.find().sort("-createdAt").limit(5).lean(),
     User.find(students).sort("-createdAt").limit(5).select("name email goalName onboarded status createdAt plan planExpiresAt picture").lean(),
+    UsageLog.aggregate([{ $match: { createdAt: { $gte: todayStart }, ms: { $gt: 0 } } }, { $group: { _id: null, avg: { $avg: "$ms" } } }]),
+    AiQuota.aggregate([{ $match: { day: dayKey() } }, { $group: { _id: null, n: { $sum: "$questions" } } }]),
   ]);
 
   const week = (rows) => Array.from({ length: 12 }, (_, i) => rows.find((r) => (r._id?.w ?? r._id) === i)?.n || 0);
@@ -86,7 +94,7 @@ router.get("/overview", need("dashboard"), wrap(async (req, res) => {
     growth: { signups: week(weeklySignups), active: week(weeklyActive), from: weeksFrom, weekMs: WEEK, totalSignups: week(weeklySignups).reduce((a, b) => a + b, 0) },
     planMix: { free: Math.max(0, total - pro), pro, priceInr: rupees(PLAN.amountPaise), days: PLAN.days },
     exams: byExam.map((e) => ({ name: e._id, n: e.n })),
-    ai: { conversationsToday: convosToday, helpfulPct: good + bad ? Math.round((good / (good + bad)) * 1000) / 10 : null, rated: good + bad, flaggedToday, spendTodayInr: spendToday, budgetInr: budget },
+    ai: { conversationsToday: convosToday, avgResponseSec: avgMsRow[0]?.avg ? Math.round(avgMsRow[0].avg / 100) / 10 : null, questionsToday: genRow[0]?.n || 0, helpfulPct: good + bad ? Math.round((good / (good + bad)) * 1000) / 10 : null, rated: good + bad, flaggedToday, spendTodayInr: spendToday, budgetInr: budget },
     activity: audits.map((a) => ({ id: a._id, actor: a.actorName || "Admin", action: a.action, target: a.targetLabel || "", detail: a.detail || null, at: a.createdAt })),
     newest: newest.map((u) => {
       const s = stats.find((x) => String(x.userId) === String(u._id));
@@ -97,13 +105,19 @@ router.get("/overview", need("dashboard"), wrap(async (req, res) => {
 }));
 
 // ---------- A.3 Learners list ----------
-router.get("/learners", need("learners"), wrap(async (req, res) => {
-  const piiOk = allows(req.perms, "learner_pii", "view");
-  const { limit, page, skip } = paging(req.query, { max: 50, def: 10 });
+// the same filters drive the list, the export and the counts
+async function learnerWhere(req, piiOk) {
   const base = { role: "student" };
   const where = { ...base };
   if (req.query.tab === "suspended") where.status = "suspended";
-  else if (req.query.tab === "active") where.status = { $ne: "suspended" };
+  else if (req.query.tab === "deletion") where.deletionRequestedAt = { $ne: null };
+  else if (req.query.tab === "active") { where.status = { $ne: "suspended" }; where.deletionRequestedAt = null; }
+  const lv = Number(req.query.level);
+  if (lv >= 1 && lv <= LEVELS.length) {      // level = a points range
+    const from = LEVELS[lv - 1].from, to = LEVELS[lv]?.from;
+    const ids = await UserStats.find({ totalXp: { $gte: from, ...(to != null && { $lt: to }) } }).distinct("userId");
+    where._id = { $in: ids };
+  }
   const q = String(req.query.q || "").trim().slice(0, 60);
   if (q) {
     const rx = new RegExp(escapeRegex(q), "i");
@@ -116,28 +130,75 @@ router.get("/learners", need("learners"), wrap(async (req, res) => {
   const joined = Number(req.query.joined);
   if ([7, 30, 90].includes(joined)) where.createdAt = { $gte: new Date(Date.now() - joined * DAY) };
 
-  const [rows, total, all, suspended, exams] = await Promise.all([
-    User.find(where).sort("-createdAt").skip(skip).limit(limit).select("name email picture goalName plan planExpiresAt status onboarded createdAt").lean(),
+  return { where, base };
+}
+
+const rowOf = (u, s, piiOk) => {
+  const last = s?.lastActiveDate ? new Date(`${s.lastActiveDate}T12:00:00Z`) : null;
+  const pts = s?.totalXp || 0, lvl = levelInfo(pts).level;
+  return {
+    id: u._id, name: u.name, email: piiOk ? u.email : maskEmail(u.email), phone: piiOk ? u.phone || "" : maskPhone(u.phone), picture: u.picture || null, exam: u.goalName || "",
+    pro: !!(u.plan === "pro" && u.planExpiresAt && new Date(u.planExpiresAt) > new Date()),
+    level: lvl, levelName: LEVEL_NAMES[lvl] || "", points: pts, streak: s?.currentStreak || 0,
+    accuracy: s?.accuracy ? Math.round(s.accuracy) : null, lastActive: last, status: statusOf(u, last), joined: u.createdAt,
+  };
+};
+const LIST_FIELDS = "name email phone picture goalName plan planExpiresAt status onboarded createdAt deletionRequestedAt";
+
+router.get("/learners", need("learners"), wrap(async (req, res) => {
+  const piiOk = allows(req.perms, "learner_pii", "view");
+  const { limit, page, skip } = paging(req.query, { max: 50, def: 10 });
+  const { where, base } = await learnerWhere(req, piiOk);
+  const [rows, total, all, suspended, deletion, exams] = await Promise.all([
+    User.find(where).sort("-createdAt").skip(skip).limit(limit).select(LIST_FIELDS).lean(),
     User.countDocuments(where),
     User.countDocuments(base),
     User.countDocuments({ ...base, status: "suspended" }),
+    User.countDocuments({ ...base, deletionRequestedAt: { $ne: null } }),
     User.distinct("goalName", { ...base, goalName: { $nin: [null, ""] } }),
   ]);
   const stats = rows.length ? await UserStats.find({ userId: { $in: rows.map((r) => r._id) } }).select("userId totalXp currentStreak accuracy lastActiveDate").lean() : [];
   res.json({
     success: true, total, page, pages: Math.max(1, Math.ceil(total / limit)), limit,
-    counts: { all, active: all - suspended, suspended }, exams: exams.sort(),
-    learners: rows.map((u) => {
-      const s = stats.find((x) => String(x.userId) === String(u._id));
-      const last = s?.lastActiveDate ? new Date(`${s.lastActiveDate}T12:00:00Z`) : null;
-      return {
-        id: u._id, name: u.name, email: piiOk ? u.email : maskEmail(u.email), picture: u.picture || null, exam: u.goalName || "",
-        pro: !!(u.plan === "pro" && u.planExpiresAt && new Date(u.planExpiresAt) > new Date()),
-        level: levelInfo(s?.totalXp || 0).level, points: s?.totalXp || 0, streak: s?.currentStreak || 0,
-        accuracy: s?.accuracy ? Math.round(s.accuracy) : null, lastActive: last, status: statusOf(u, last), joined: u.createdAt,
-      };
-    }),
+    counts: { all, active: all - suspended - deletion, suspended, deletion }, exams: exams.sort(),
+    levels: LEVELS.map((l) => ({ level: l.n, name: LEVEL_NAMES[l.n] })),
+    learners: rows.map((u) => rowOf(u, stats.find((x) => String(x.userId) === String(u._id)), piiOk)),
   });
+}));
+
+// CSV of whatever the filters currently show (contact details stay masked unless the role may see them)
+router.get("/learners-export", need("learners", "export"), wrap(async (req, res) => {
+  const piiOk = allows(req.perms, "learner_pii", "view");
+  const { where } = await learnerWhere(req, piiOk);
+  const rows = await User.find(where).sort("-createdAt").limit(20000).select(LIST_FIELDS).lean();
+  const stats = await UserStats.find({ userId: { $in: rows.map((r) => r._id) } }).select("userId totalXp currentStreak accuracy lastActiveDate").lean();
+  const byId = new Map(stats.map((s) => [String(s.userId), s]));
+  const data = rows.map((u) => rowOf(u, byId.get(String(u._id)), piiOk));
+  await audit(req, "learners.export", { targetType: "learners", targetLabel: `${data.length} learners`, detail: { filters: req.query } });
+  res.setHeader("Content-Type", "application/vnd.ms-excel; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="learners-${new Date().toISOString().slice(0, 10)}.xls"`);
+  res.send(toXls(data, [["Name", "name"], ["Email", "email"], ["Phone", "phone"], ["Target exam", "exam"], ["Plan", (r) => (r.pro ? "Pro" : "Free")], ["Level", (r) => `L${r.level} ${r.levelName}`], ["Points", "points"],
+    ["Streak", "streak"], ["Accuracy %", (r) => r.accuracy ?? ""], ["Status", "status"], ["Joined", "joined"]], "Learners"));
+}));
+
+// suspend several learners at once (same guards and audit entry as one at a time)
+router.post("/learners-bulk/suspend", need("learners", "edit"), wrap(async (req, res) => {
+  const ids = [...new Set((Array.isArray(req.body.ids) ? req.body.ids : []).map(String))].filter(okId).slice(0, 100);
+  const p = suspension.plan(req.body);
+  if (!ids.length) return res.status(400).json({ success: false, message: "Pick at least one learner." });
+  if (p.error) return res.status(400).json({ success: false, message: p.error });
+  const adminCount = await User.countDocuments({ role: "admin", status: { $ne: "suspended" } });
+  let done = 0; const skipped = [];
+  for (const id of ids) {
+    const target = await User.findById(id);
+    const problem = suspendProblem({ actorId: req.user.id, target, adminCount });
+    if (problem || target.status === "suspended") { skipped.push(target?.email || id); continue; }
+    suspension.apply(target, p);
+    await target.save(); await revokeAllFor(target._id); forgetUser(target._id);
+    await audit(req, "learner.suspend", { targetType: "user", targetId: target._id, targetLabel: target.email, detail: { reason: p.reason, category: p.category, duration: p.duration, until: p.until, bulk: true } });
+    done++;
+  }
+  res.json({ success: true, suspended: done, skipped });
 }));
 
 // ---------- A.4 Learner detail ----------
@@ -165,13 +226,17 @@ router.get("/learners/:id", need("learners"), wrap(async (req, res) => {
   const last = stats?.lastActiveDate ? new Date(`${stats.lastActiveDate}T12:00:00Z`) : null;
   const pro = !!(u.plan === "pro" && u.planExpiresAt && new Date(u.planExpiresAt) > new Date());
   const lastPaid = payments.find((p) => p.status === "paid");
+  const firstPaid = await Payment.findOne({ userId: u._id, status: "paid" }).sort("paidAt").select("paidAt").lean();
   res.json({
     success: true,
     learner: {
       id: u._id, name: u.name, email: piiOk ? u.email : maskEmail(u.email), phone: piiOk ? u.phone || "" : maskPhone(u.phone), picture: u.picture || null, role: u.role,
       city: [u.district, u.state].filter(Boolean).join(", "), exam: u.goalName || "", status: statusOf(u, last),
-      suspendedAt: u.suspendedAt || null, suspendReason: u.suspendReason || "", pro, planExpiresAt: pro ? u.planExpiresAt : null,
-      level: levelInfo(pts).level, joined: u.createdAt, dailyGoal: u.dailyGoal, className: u.className || "", school: u.school || "",
+      suspendedAt: u.suspendedAt || null, suspendReason: u.suspendReason || "", suspendedUntil: u.suspendedUntil || null, pro, planExpiresAt: pro ? u.planExpiresAt : null,
+      level: levelInfo(pts).level, levelName: LEVEL_NAMES[levelInfo(pts).level] || "", joined: u.createdAt, dailyGoal: u.dailyGoal,
+      controls: { ai: !u.aiBlocked, leaderboard: !u.hideFromBoard, referrals: !u.noReferralRewards },
+      deletion: u.deletionRequestedAt ? { at: u.deletionRequestedAt, by: String(u.deletionRequestedBy || ""), byMe: String(u.deletionRequestedBy || "") === String(req.user.id), reason: u.deletionReason || "" } : null,
+      canReset: !!u.passwordHash, className: u.className || "", school: u.school || "",
       referredBy: referrer ? shortName(referrer.name) : "", signIn: u.googleId ? "Google" : "Email",
       lastLogin: login ? { at: login.createdAt, device: deviceOf(login.userAgent) } : null,
     },
@@ -179,7 +244,7 @@ router.get("/learners/:id", need("learners"), wrap(async (req, res) => {
       level: levelInfo(pts).level, answered: stats?.answered || 0, accuracy: stats?.accuracy ? Math.round(stats.accuracy) : null, badges: (stats?.badges || []).length },
     mastery: mastery.map((m) => ({ subject: m._id || "General", answered: m.answered, pct: Math.round((m.correct / m.answered) * 100) })),
     activity: events.map((e) => ({ type: e.type, xp: e.xp, at: e.createdAt })),
-    subscription: { active: pro, autopay: !!u.autopay, status: u.subscriptionStatus || null, expires: pro ? u.planExpiresAt : null, amount: lastPaid ? rupees(lastPaid.amount) : null, lastPaidAt: lastPaid?.paidAt || null,
+    subscription: { active: pro, autopay: !!u.autopay, status: u.subscriptionStatus || null, expires: pro ? u.planExpiresAt : null, amount: lastPaid ? rupees(lastPaid.amount) : null, lastPaidAt: lastPaid?.paidAt || null, startedAt: firstPaid?.paidAt || null, lastPaymentId: lastPaid ? String(lastPaid._id) : null,
       lifetime: rupees(lifetime[0]?.n || 0), passes: lifetime[0]?.c || 0, bonusChats: u.bonusChats || 0 },
     billing: payments.map((p) => ({ id: p._id, orderId: p.orderId, amount: rupees(p.amount), status: p.status, at: p.paidAt || p.createdAt })),
     referrals: friends.map((f) => ({ id: f._id, name: shortName(f.name), rewarded: !!f.referralRewarded, joined: f.createdAt })),
@@ -192,31 +257,133 @@ const suspendTarget = async (req, res) => {
 };
 
 router.post("/learners/:id/suspend", need("learners", "edit"), wrap(async (req, res) => {
-  const reason = String(req.body.reason || "").trim().slice(0, 300);
-  if (!reason) return res.status(400).json({ success: false, message: "Please write the reason for suspending." });
+  const p = suspension.plan(req.body);
+  if (p.error) return res.status(400).json({ success: false, message: p.error });
   const target = await suspendTarget(req, res); if (res.headersSent) return;
   const adminCount = await User.countDocuments({ role: "admin", status: { $ne: "suspended" } });
   const problem = suspendProblem({ actorId: req.user.id, target, adminCount });
   if (problem) return res.status(target ? 400 : 404).json({ success: false, message: problem });
-  target.status = "suspended"; target.suspendedAt = new Date(); target.suspendReason = reason;
+  suspension.apply(target, p);
   await target.save();
   await revokeAllFor(target._id);          // sign them out everywhere
   forgetUser(target._id);                  // and stop their current access token straight away
-  await audit(req, "learner.suspend", { targetType: "user", targetId: target._id, targetLabel: target.email, detail: { reason } });
-  res.json({ success: true });
+  await audit(req, "learner.suspend", { targetType: "user", targetId: target._id, targetLabel: target.email, detail: { reason: p.reason, category: p.category, duration: p.duration, until: p.until } });
+  res.json({ success: true, until: p.until });
 }));
 
 router.post("/learners/:id/reinstate", need("learners", "edit"), wrap(async (req, res) => {
   const target = await suspendTarget(req, res); if (res.headersSent) return;
   if (!target || target.status !== "suspended") return res.status(400).json({ success: false, message: "This learner is not suspended." });
-  target.status = "active"; target.suspendedAt = undefined; target.suspendReason = undefined;
+  suspension.clear(target);
   await target.save();
   forgetUser(target._id);
   await audit(req, "learner.reinstate", { targetType: "user", targetId: target._id, targetLabel: target.email });
   res.json({ success: true });
 }));
 
+// ---------- learner admin controls, plan change, reset link, deletion ----------
+const learnerOnly = async (req, res) => {
+  const t = await suspendTarget(req, res); if (res.headersSent) return null;
+  if (!t || t.role !== "student") { res.status(404).json({ success: false, message: "Learner not found" }); return null; }
+  return t;
+};
+
+router.patch("/learners/:id/controls", need("learners", "edit"), wrap(async (req, res) => {
+  const t = await learnerOnly(req, res); if (!t) return;
+  const b = req.body || {}, before = { ai: !t.aiBlocked, leaderboard: !t.hideFromBoard, referrals: !t.noReferralRewards };
+  if (typeof b.ai === "boolean") t.aiBlocked = !b.ai;
+  if (typeof b.leaderboard === "boolean") t.hideFromBoard = !b.leaderboard;
+  if (typeof b.referrals === "boolean") t.noReferralRewards = !b.referrals;
+  await t.save();
+  const after = { ai: !t.aiBlocked, leaderboard: !t.hideFromBoard, referrals: !t.noReferralRewards };
+  await audit(req, "learner.controls", { targetType: "user", targetId: t._id, targetLabel: t.email, detail: { before, after } });
+  res.json({ success: true, controls: after });
+}));
+
+// give or take away Pro without a payment (for example a goodwill month). Learners who pay by auto-pay must cancel that first.
+router.post("/learners/:id/plan", need("learners", "edit"), wrap(async (req, res) => {
+  const t = await learnerOnly(req, res); if (!t) return;
+  const action = req.body.action, reason = String(req.body.reason || "").trim().slice(0, 300);
+  if (!reason) return res.status(400).json({ success: false, message: "Please write the reason for the change." });
+  if (action === "grant") {
+    const days = Math.round(Number(req.body.days));
+    if (!(days >= 1 && days <= 365)) return res.status(400).json({ success: false, message: "Days must be between 1 and 365." });
+    const from = t.plan === "pro" && t.planExpiresAt && t.planExpiresAt > new Date() ? t.planExpiresAt : new Date();
+    t.plan = "pro"; t.planExpiresAt = new Date(from.getTime() + days * DAY);
+  } else if (action === "revoke") {
+    if (t.autopay && t.subscriptionStatus === "active") return res.status(400).json({ success: false, message: "This learner pays by auto-pay. Cancel the subscription first, or they would be charged again." });
+    t.plan = "free"; t.planExpiresAt = new Date();
+  } else return res.status(400).json({ success: false, message: "Choose grant or revoke." });
+  await t.save();
+  await audit(req, action === "grant" ? "learner.plan.grant" : "learner.plan.revoke", { targetType: "user", targetId: t._id, targetLabel: t.email, detail: { reason, days: req.body.days || null, until: t.planExpiresAt } });
+  res.json({ success: true, planExpiresAt: t.planExpiresAt });
+}));
+
+// a one-time link (30 minutes) the Super Admin passes to the learner; only for learners who sign in with a password
+router.post("/learners/:id/reset-link", need("learners", "edit"), wrap(async (req, res) => {
+  const t = await learnerOnly(req, res); if (!t) return;
+  if (!t.passwordHash) return res.status(400).json({ success: false, message: "This learner signs in with Google, so there is no password to reset." });
+  const token = crypto.randomBytes(24).toString("hex");
+  t.resetToken = crypto.createHash("sha256").update(token).digest("hex");
+  t.resetTokenExpires = new Date(Date.now() + 30 * 60 * 1000);
+  await t.save();
+  await audit(req, "learner.reset_link", { targetType: "user", targetId: t._id, targetLabel: t.email });
+  res.json({ success: true, link: `${process.env.CLIENT_URL?.split(",")[0] || "http://localhost:5173"}/reset-password?token=${token}`, minutes: 30 });
+}));
+
+// deleting an account takes two admins: one asks, another approves
+router.post("/learners/:id/delete-request", need("learners", "delete"), wrap(async (req, res) => {
+  const t = await learnerOnly(req, res); if (!t) return;
+  const reason = String(req.body.reason || "").trim().slice(0, 300);
+  if (!reason) return res.status(400).json({ success: false, message: "Please write the reason for deleting this account." });
+  if (t.deletionRequestedAt) return res.status(400).json({ success: false, message: "A deletion request is already waiting for approval." });
+  t.deletionRequestedAt = new Date(); t.deletionRequestedBy = req.user.id; t.deletionReason = reason;
+  await t.save();
+  await audit(req, "learner.delete_request", { targetType: "user", targetId: t._id, targetLabel: t.email, detail: { reason } });
+  res.json({ success: true });
+}));
+
+router.post("/learners/:id/delete-cancel", need("learners", "delete"), wrap(async (req, res) => {
+  const t = await learnerOnly(req, res); if (!t) return;
+  if (!t.deletionRequestedAt) return res.status(400).json({ success: false, message: "There is no deletion request for this learner." });
+  t.deletionRequestedAt = undefined; t.deletionRequestedBy = undefined; t.deletionReason = undefined;
+  await t.save();
+  await audit(req, "learner.delete_cancel", { targetType: "user", targetId: t._id, targetLabel: t.email });
+  res.json({ success: true });
+}));
+
+router.post("/learners/:id/delete-approve", need("learners", "approve"), wrap(async (req, res) => {
+  const t = await learnerOnly(req, res); if (!t) return;
+  if (!t.deletionRequestedAt) return res.status(400).json({ success: false, message: "There is no deletion request for this learner." });
+  if (String(t.deletionRequestedBy) === String(req.user.id)) return res.status(403).json({ success: false, message: "A second admin must approve this. You made the request." });
+  const label = t.email, id = t._id;
+  await revokeAllFor(id);
+  // progress, mistakes, chats, files and notifications go; payment records stay (GST law), as the privacy settings state
+  const KEEP = new Set(["Payment", "UsageLog", "AuditLog", "SupportTicket"]);
+  const wiped = {};
+  for (const m of Object.values(mongoose.models)) {
+    if (m.modelName === "User" || KEEP.has(m.modelName) || !m.schema.path("userId")) continue;
+    const r = await m.deleteMany({ userId: id }); if (r.deletedCount) wiped[m.modelName] = r.deletedCount;
+  }
+  await User.deleteOne({ _id: id }); forgetUser(id);
+  await DataRequest.create({ kind: "deletion", source: "admin", name: t.name, requestedAt: t.deletionRequestedAt }).catch(() => {});
+  await audit(req, "learner.delete", { targetType: "user", targetId: id, targetLabel: label, detail: { requestedBy: String(t.deletionRequestedBy), wiped } });
+  res.json({ success: true });
+}));
+
 // ---------- A.5 Subscriptions & revenue ----------
+// every payment as CSV (learner contact details follow the same masking as the rest of the panel)
+router.get("/payments-export", need("subscriptions", "export"), wrap(async (req, res) => {
+  const piiOk = allows(req.perms, "learner_pii", "view");
+  const where = ["paid", "failed", "refunded", "created"].includes(req.query.status) ? { status: req.query.status } : {};
+  const rows = await Payment.find(where).sort("-createdAt").limit(20000).populate("userId", "name email").lean();
+  await audit(req, "payments.export", { targetType: "payments", targetLabel: `${rows.length} payments` });
+  res.setHeader("Content-Type", "application/vnd.ms-excel; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="payments-${new Date().toISOString().slice(0, 10)}.xls"`);
+  res.send(toXls(rows, [["Date", (r) => r.paidAt || r.createdAt], ["Learner", (r) => r.userId?.name || ""], ["Email", (r) => (piiOk ? r.userId?.email : maskEmail(r.userId?.email)) || ""], ["Amount (INR)", (r) => rupees(r.amount)],
+    ["Method", (r) => r.method || ""], ["Status", "status"], ["Order", "orderId"], ["Payment", "paymentId"], ["Refunded on", "refundedAt"], ["Refund reason", "refundReason"]], "Payments"));
+}));
+
 router.get("/subscriptions", need("subscriptions"), wrap(async (req, res) => {
   const now = Date.now();
   const since = new Date(now - 30 * DAY), before = new Date(now - 60 * DAY);
@@ -257,7 +424,7 @@ router.get("/subscriptions", need("subscriptions"), wrap(async (req, res) => {
     transactions: recent.map((p) => ({
       id: p._id, learner: p.userId ? { id: p.userId._id, name: p.userId.name, picture: p.userId.picture || null } : { name: "Deleted learner" },
       amount: rupees(p.amount), status: p.status === "paid" ? "paid" : p.status === "failed" ? "failed" : p.status === "refunded" ? "refunded" : "pending", at: p.paidAt || p.createdAt,
-      refundable: p.status === "paid" && !!p.paymentId,
+      refundable: p.status === "paid" && !!p.paymentId, method: p.method || "",
     })),
   });
 }));
@@ -279,58 +446,70 @@ router.get("/referrals", need("referrals"), wrap(async (req, res) => {
   ]);
   const people = await User.find({ _id: { $in: top.map((t) => t._id) } }).select("name email picture goalName referralRewardsGiven").lean();
   const allSignups = await User.countDocuments(referred);
+  const piiOk = allows(req.perms, "learner_pii", "view");
+  // who each top referrer invited, and which friends signed in from the inviter's own network
+  const friendsAll = await User.find({ referredBy: { $in: top.map((t) => t._id) } }).sort("-createdAt").limit(2000).select("name email picture referredBy referralRewarded referralHoldUntil referralBlocked createdAt").lean();
+  const ips = await ipsOf([...top.map((t) => t._id), ...friendsAll.map((f) => f._id)]);
+  const proAll = await User.countDocuments({ ...referred, ...activePro() });
   res.json({
     success: true, days: n,
-    kpis: { codes, signups: allSignups, finished: given, chatsGiven: (sum(givers) + given) * BONUS },
+    kpis: { codes, signups: allSignups, finished: given, pro: proAll, chatsGiven: (sum(givers) + given) * BONUS },
     funnel: [
       { label: "Invite codes created", n: codes },
       { label: "Friends who signed up", n: signups },
       { label: "Finished first level", n: finished },
       { label: "Upgraded to Pro", n: pro },
     ],
-    rules: { referrerChats: BONUS, friendChats: BONUS, maxRewarded: MAX_REWARDED, trigger: "when the friend clears their first stage" },
+    rules: { referrerChats: BONUS, friendChats: BONUS, maxRewarded: MAX_REWARDED, holdHours: HOLD_HOURS, trigger: "when the friend clears their first stage",
+      fraud: { ...flags.referral }, canEdit: allows(req.perms, "referrals", "edit") },
     top: top.map((t) => {
       const p = people.find((x) => String(x._id) === String(t._id));
-      return { id: t._id, name: p ? shortName(p.name) : "Deleted learner", email: p && allows(req.perms, "learner_pii", "view") ? p.email : "", exam: p?.goalName || "", picture: p?.picture || null,
-        signups: t.signups, finished: t.finished, pro: t.pro, chats: (p?.referralRewardsGiven || 0) * BONUS, status: (p?.referralRewardsGiven || 0) >= MAX_REWARDED ? "capped" : "ok" };
+      const mine = friendsAll.filter((f) => String(f.referredBy) === String(t._id));
+      const own = ips.get(String(t._id));
+      const shared = own ? mine.filter((f) => [...(ips.get(String(f._id)) || [])].some((ip) => own.has(ip))).length : 0;
+      const held = mine.filter((f) => !f.referralRewarded && ((f.referralHoldUntil && f.referralHoldUntil > new Date()) || f.referralBlocked)).length;
+      const capped = (p?.referralRewardsGiven || 0) >= MAX_REWARDED;
+      const last = mine[0];
+      return { id: t._id, name: p ? shortName(p.name) : "Deleted learner", email: p && piiOk ? p.email : "", exam: p?.goalName || "", picture: p?.picture || null,
+        friend: last ? { name: shortName(last.name), email: piiOk ? last.email : maskEmail(last.email), picture: last.picture || null, more: Math.max(0, mine.length - 1) } : null,
+        signups: t.signups, finished: t.finished, pro: t.pro, chats: (p?.referralRewardsGiven || 0) * BONUS,
+        status: shared ? "suspicious" : held ? "held" : capped ? "capped" : "ok", note: shared ? `Same network · ${shared} ${shared === 1 ? "friend" : "friends"}` : held ? `${held} reward${held === 1 ? "" : "s"} on hold` : "" };
     }),
   });
 }));
 
-// ---------- A.11 Mastishq AI ----------
-const FEATURE_LABEL = { quiz: "Question generation", verify: "Answer check", tutor: "Ask AI (open chat)", ask_why: "In-question doubt chat", steps: "Step-by-step solutions", similar: "Similar questions" };
-router.get("/ai", need("ai_settings"), wrap(async (req, res) => {
-  const todayStart = dayStartIST();
-  const monthStart = new Date(Date.now() - 30 * DAY);
-  const [today, byHour, byFeature, byModel, convos, rated, flagged, flaggedCount] = await Promise.all([
-    UsageLog.aggregate([{ $match: { createdAt: { $gte: todayStart } } }, { $group: { _id: null, calls: { $sum: 1 }, usd: { $sum: "$costUsd" }, searches: { $sum: "$searches" } } }]),
-    UsageLog.aggregate([{ $match: { createdAt: { $gte: todayStart } } }, { $group: { _id: { $hour: { date: "$createdAt", timezone: "Asia/Kolkata" } }, n: { $sum: 1 } } }]),
-    UsageLog.aggregate([{ $match: { createdAt: { $gte: todayStart } } }, { $group: { _id: "$feature", n: { $sum: 1 }, usd: { $sum: "$costUsd" } } }, { $sort: { n: -1 } }]),
-    UsageLog.aggregate([{ $match: { createdAt: { $gte: monthStart } } }, { $group: { _id: "$model", n: { $sum: 1 }, usd: { $sum: "$costUsd" } } }, { $sort: { usd: -1 } }]),
-    Conversation.countDocuments({ updatedAt: { $gte: todayStart } }),
-    Feedback.aggregate([{ $match: { kind: { $in: ["helpful", "not_helpful"] }, createdAt: { $gte: monthStart } } }, { $group: { _id: "$kind", n: { $sum: 1 } } }]),
-    Feedback.find({ kind: { $in: ["report_answer", "report_question", "not_helpful"] }, status: "new" }).sort("-createdAt").limit(8).populate("userId", "name").lean(),
-    Feedback.countDocuments({ kind: { $in: ["report_answer", "report_question", "not_helpful"] }, status: "new" }),
-  ]);
-  const good = rated.find((r) => r._id === "helpful")?.n || 0, bad = rated.find((r) => r._id === "not_helpful")?.n || 0;
-  const budget = dailyBudgetInr();
-  const spend = inr(today[0]?.usd || 0);
-  const KIND = { report_answer: "Reported answer", report_question: "Reported question", not_helpful: "Thumbs down" };
-  res.json({
-    success: true, rate: usdToInr(),
-    kpis: { conversationsToday: convos, callsToday: today[0]?.calls || 0, helpfulPct: good + bad ? Math.round((good / (good + bad)) * 1000) / 10 : null, rated: good + bad,
-      spendTodayInr: spend, budgetInr: budget, budgetPct: budget ? Math.min(100, Math.round((spend / budget) * 100)) : null, searchesToday: today[0]?.searches || 0 },
-    byHour: Array.from({ length: 24 }, (_, h) => byHour.find((r) => r._id === h)?.n || 0),
-    byFeature: byFeature.map((f) => ({ key: f._id, label: FEATURE_LABEL[f._id] || f._id || "Other", n: f.n, costInr: inr(f.usd) })),
-    byModel: byModel.map((m) => ({ model: m._id || "unknown", calls: m.n, costInr: inr(m.usd) })),
-    flaggedCount,
-    flagged: flagged.map((f) => ({ id: f._id, learner: f.userId ? shortName(f.userId.name) : "Learner", kind: KIND[f.kind] || f.kind, text: String(f.question || f.answer || f.note || "").slice(0, 160), note: String(f.note || "").slice(0, 120), at: f.createdAt })),
-  });
+// every referral as an Excel file: who invited whom, and what happened to the reward
+router.get("/referrals-export", need("referrals", "export"), wrap(async (req, res) => {
+  const piiOk = allows(req.perms, "learner_pii", "view");
+  const friends = await User.find({ referredBy: { $ne: null } }).sort("-createdAt").limit(20000).select("name email referredBy referralRewarded referralHoldUntil referralBlocked createdAt").lean();
+  const inviters = await User.find({ _id: { $in: [...new Set(friends.map((f) => String(f.referredBy)))] } }).select("name email").lean();
+  const byId = new Map(inviters.map((i) => [String(i._id), i]));
+  await audit(req, "referrals.export", { targetType: "referrals", targetLabel: `${friends.length} referrals` });
+  res.setHeader("Content-Type", "application/vnd.ms-excel; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="referrals-${new Date().toISOString().slice(0, 10)}.xls"`);
+  const mail = (e) => (e ? (piiOk ? e : maskEmail(e)) : "");
+  res.send(toXls(friends, [["Inviter", (f) => byId.get(String(f.referredBy))?.name || "Deleted learner"], ["Inviter email", (f) => mail(byId.get(String(f.referredBy))?.email)], ["Friend", "name"], ["Friend email", (f) => mail(f.email)],
+    ["Joined", "createdAt"], ["Finished first level", (f) => (f.referralRewarded ? "Yes" : "No")],
+    ["Reward", (f) => (f.referralRewarded ? "Paid" : f.referralBlocked ? "Blocked" : f.referralHoldUntil ? "On hold" : "Not yet")], ["Reason", (f) => f.referralBlocked || ""]], "Referrals"));
+}));
+
+// fraud checks on invite rewards (Reward rules card)
+router.patch("/referrals/rules", need("referrals", "edit"), wrap(async (req, res) => {
+  const before = flags.referral, flagsLib = require("../lib/flags");
+  const { values, error } = flagsLib.clean({ referral: req.body }, flagsLib.snapshot());
+  if (error) return res.status(400).json({ success: false, message: error });
+  const changed = Object.keys(values.referral).filter((k) => values.referral[k] !== before[k]);
+  await flagsLib.save(values, req.user.id);
+  await audit(req, "referrals.rules", { targetType: "settings", targetLabel: "Referral fraud checks", detail: { changed: changed.map((k) => `${k} ${values.referral[k] ? "on" : "off"}`) } });
+  res.json({ success: true, fraud: { ...values.referral } });
 }));
 
 // roles, team and audit log / content / settings and refunds live in their own files
+router.use(require("./adminAI"));
 router.use(require("./adminAccess"));
 router.use(require("./adminContent"));
 router.use(require("./adminSettings"));
+router.use(require("./adminPlatform"));
+router.use(require("./adminBranding"));
 
 module.exports = router;

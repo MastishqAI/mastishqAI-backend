@@ -28,6 +28,7 @@ app.use(cookieParser());
 app.use("/api/payments/webhook", express.raw({ type: "*/*", limit: "256kb" }));
 app.use(express.json({ limit: "1mb" }));
 app.use(morgan(isProd ? "combined" : "dev"));
+app.use(require("./lib/flags").maintenanceGate);
 
 app.get("/", (_req, res) => res.send("SmartLearn API running"));
 app.get("/health", (_req, res) =>
@@ -41,6 +42,7 @@ app.use("/api/auth/register", limiter(20));
 app.use("/api/auth/forgot-password", limiter(10));
 app.use("/api/auth/reset-password", limiter(10));
 app.use("/api/auth", require("./routes/auth"));
+app.use("/api", require("./routes/adminBranding").publicRouter);          // published logo, dark logo and favicon
 app.use("/api/onboarding", require("./routes/onboarding"));
 app.use("/api/courses", require("./routes/courses"));
 app.use("/api/xp", require("./routes/xp"));
@@ -69,6 +71,14 @@ mongoose
   .connect(process.env.MONGODB_URI)
   .then(async () => {
     console.log("MongoDB connected");
+    const lift = () => require("./lib/suspension").liftExpired().catch((e) => console.error("suspension sweep failed:", e.message));
+    const release = () => require("./lib/referral").releaseHeld().catch((e) => console.error("referral release failed:", e.message));
+    lift(); release(); setInterval(() => { lift(); release(); }, 60 * 1000).unref();                                                              // timed suspensions end by themselves
+    const keep = () => require("./lib/retention").sweep().catch((e) => console.error("retention sweep failed:", e.message));
+    setInterval(keep, 10 * 60 * 1000).unref();
+    await require("./lib/gamification").load().catch((e) => console.error("gamification not loaded:", e.message));   // published points rules and badges
+    await require("./lib/prompts").refresh().catch((e) => console.error("prompts not loaded:", e.message));   // admin-written AI instructions
+    await require("./lib/flags").load().catch((e) => console.error("flags not loaded:", e.message));        // maintenance mode, sign-up and AI switches
     await require("./lib/settings").loadAll().catch((e) => console.error("settings not loaded:", e.message));   // price / limits changed from the admin panel
     const server = app.listen(PORT, () => console.log(`API listening on port ${PORT} (${isProd ? "production" : "development"})`));
     // finish in-flight requests, then exit (systemd sends SIGTERM on restart/stop)

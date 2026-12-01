@@ -33,4 +33,22 @@ function parseCsv(text = "") {
   return rows;
 }
 
-module.exports = { toCsv, parseCsv, cell };
+// An Excel file (.xls, "XML Spreadsheet 2003"): opens directly in Excel, Google Sheets and LibreOffice, no extra library.
+// Text cells are stored as text, so a value like =1+1 is never run as a formula.
+const esc = (v) => String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+function xcell(v) {
+  if (v == null || v === "") return '<Cell><Data ss:Type="String"></Data></Cell>';
+  if (typeof v === "number" && Number.isFinite(v)) return `<Cell><Data ss:Type="Number">${v}</Data></Cell>`;
+  if (v instanceof Date) return `<Cell ss:StyleID="d"><Data ss:Type="DateTime">${v.toISOString().slice(0, 19)}</Data></Cell>`;
+  return `<Cell><Data ss:Type="String">${esc(v)}</Data></Cell>`;
+}
+function toXls(rows, columns, sheet = "Sheet1") {
+  const head = `<Row>${columns.map(([h]) => `<Cell ss:StyleID="h"><Data ss:Type="String">${esc(h)}</Data></Cell>`).join("")}</Row>`;
+  const body = rows.map((r) => `<Row>${columns.map(([, k]) => xcell(typeof k === "function" ? k(r) : r[k])).join("")}</Row>`).join("");
+  return `<?xml version="1.0" encoding="UTF-8"?><?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Styles><Style ss:ID="h"><Font ss:Bold="1"/><Interior ss:Color="#E8F4FD" ss:Pattern="Solid"/></Style><Style ss:ID="d"><NumberFormat ss:Format="yyyy\-mm\-dd\ hh:mm"/></Style></Styles>
+<Worksheet ss:Name="${esc(String(sheet).slice(0, 31))}"><Table>${head}${body}</Table></Worksheet></Workbook>`;
+}
+
+module.exports = { toCsv, toXls, parseCsv, cell };

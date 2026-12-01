@@ -4,6 +4,7 @@ const mongoose = require("mongoose");
 const { User, BankQuestion, Feedback, StageAttempt } = require("../models");
 const { wrap, need } = require("../middleware");
 const { audit } = require("../lib/audit");
+const { allows } = require("../lib/permissions");
 const { paging, escapeRegex } = require("../lib/admin");
 const { cleanQuestion, parseImport, DIFFICULTY, STATUSES } = require("../lib/bank");
 const { getSubjects, saveSubjects, cleanSubjects } = require("../lib/settings");
@@ -232,23 +233,82 @@ router.post("/reports/:id/save-to-bank", need("questions", "create"), wrap(async
   res.status(201).json({ success: true, id: b._id });
 }));
 
-// ---------- gamification (read-only: levels and badges are defined in code) ----------
-router.get("/gamification", need("gamification"), wrap(async (req, res) => {
-  const { LEVELS } = require("../lib/xp");
+// ---------- gamification: points rules, levels, badges, leaderboard ----------
+// Edits are saved as a draft; learners see them only after Publish changes.
+const gam = require("../lib/gamification");
+// Monday 00:00 and the 1st, both in India time (what "this week" and "this month" mean on the board)
+const istStart = (unit) => {
+  const d = new Date(Date.now() + 5.5 * 3600e3); d.setUTCHours(0, 0, 0, 0);
+  if (unit === "week") d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  if (unit === "month") d.setUTCDate(1);
+  return new Date(d.getTime() - 5.5 * 3600e3);
+};
+const view = async (req) => {
+  const { LEVELS, LEVEL_NAMES } = require("../lib/xp");
   const { BADGES } = require("../lib/progress");
-  const { UserStats } = require("../models");
-  const [earned, perLevel, top, total] = await Promise.all([
+  const { UserStats, XpEvent, User } = require("../models");
+  const board = ["week", "month"].includes(req.query?.board) ? req.query.board : "all";
+  const draft = await gam.getDraft();
+  const effective = draft ? gam.clean(draft, gam.clone(gam.live)).values || gam.live : gam.live;
+  const froms = effective.levels;
+  const [earned, perLevel, total, streak, month] = await Promise.all([
     UserStats.aggregate([{ $unwind: "$badges" }, { $group: { _id: "$badges", n: { $sum: 1 } } }]),
-    UserStats.aggregate([{ $group: { _id: "$level", n: { $sum: 1 } } }]),
-    UserStats.find().sort("-totalXp").limit(10).populate("userId", "name role").lean(),
+    UserStats.aggregate([{ $bucket: { groupBy: "$totalXp", boundaries: [...froms, 1e13], default: "other", output: { n: { $sum: 1 } } } }]),     // learners per level, by the thresholds shown
     UserStats.countDocuments(),
+    UserStats.aggregate([{ $group: { _id: null, best: { $max: "$longestStreak" }, avg: { $avg: "$currentStreak" }, three: { $sum: { $cond: [{ $gte: ["$currentStreak", 3] }, 1, 0] } }, active: { $sum: { $cond: [{ $gte: ["$currentStreak", 1] }, 1, 0] } } } }]),
+    XpEvent.aggregate([{ $match: { createdAt: { $gte: istStart("month") } } }, { $group: { _id: null, n: { $sum: "$xp" } } }]),
   ]);
-  res.json({
-    success: true, learnersWithStats: total,
-    levels: LEVELS.map((l) => ({ level: l.n, from: l.from, unlocks: l.unlocks, learners: perLevel.find((p) => p._id === l.n)?.n || 0 })),
-    badges: BADGES.map((b) => ({ key: b.key, name: b.name, desc: b.desc, earned: earned.find((e) => e._id === b.key)?.n || 0 })),
-    leaderboard: top.filter((t) => t.userId && t.userId.role === "student").map((t, i) => ({ rank: i + 1, name: short(t.userId.name), points: t.totalXp, streak: t.currentStreak, level: t.level })),
+  // the top of the board, for the chosen period
+  let ranked;
+  if (board === "all") {
+    const top = await UserStats.find().sort("-totalXp").limit(40).populate("userId", "name role status hideFromBoard goalName").lean();
+    ranked = top.filter((t) => t.userId).map((t) => ({ u: t.userId, points: t.totalXp }));
+  } else {
+    const sums = await XpEvent.aggregate([{ $match: { createdAt: { $gte: istStart(board) } } }, { $group: { _id: "$userId", n: { $sum: "$xp" } } }, { $sort: { n: -1 } }, { $limit: 40 }]);
+    const users = await User.find({ _id: { $in: sums.map((x) => x._id) } }).select("name role status hideFromBoard goalName").lean();
+    ranked = sums.map((x) => ({ u: users.find((y) => String(y._id) === String(x._id)), points: x.n })).filter((x) => x.u);
+  }
+  const n = (name) => earned.find((e) => e._id === name)?.n || 0;
+  const rows = ranked.filter((t) => t.u.role === "student").slice(0, 8).map((t, i) => {
+    const u = t.u, suspended = u.status === "suspended", hidden = !!u.hideFromBoard;
+    return { rank: i + 1, name: short(u.name), exam: u.goalName || "", points: t.points, hidden: suspended ? (effective.hideSuspended ? "Hidden · Suspended" : "") : hidden ? "Hidden by admin" : "" };
   });
+  const st = streak[0] || {};
+  return {
+    success: true, canEdit: allows(req.perms, "gamification", "edit"), learnersWithStats: total, pointsThisMonth: month[0]?.n || 0, board,
+    live: gam.live, draft: effective, hasDraft: !!draft, changes: draft ? gam.changes(gam.live, effective) : [],
+    levels: LEVELS.map((l, i) => ({ level: l.n, name: LEVEL_NAMES[l.n], from: froms[i], unlocks: l.unlocks, learners: perLevel.find((p) => p._id === froms[i])?.n || 0 })),
+    builtinBadges: BADGES.map((b) => ({ key: b.key, name: b.name, desc: b.desc, earned: n(b.name) })),
+    customBadges: effective.badges.map((b) => ({ ...b, earned: n(b.name) })),
+    streaks: { best: st.best || 0, avg: Math.round((st.avg || 0) * 10) / 10, threePlusPct: st.active ? Math.round((st.three / st.active) * 100) : 0, activeNow: st.active || 0 },
+    leaderboard: rows,
+  };
+};
+router.get("/gamification", need("gamification"), wrap(async (req, res) => res.json(await view(req))));
+
+router.patch("/gamification/draft", need("gamification", "edit"), wrap(async (req, res) => {
+  const cur = (await gam.getDraft()) || gam.live;
+  const { values, error } = gam.clean(req.body, gam.clone(cur));
+  if (error) return res.status(400).json({ success: false, message: error });
+  if (!gam.changes(gam.live, values).length) await gam.discardDraft(); else await gam.saveDraft(values, req.user.id);   // nothing differs from live: no draft
+  res.json(await view(req));
+}));
+
+router.post("/gamification/publish", need("gamification", "edit"), wrap(async (req, res) => {
+  const draft = await gam.getDraft();
+  if (!draft) return res.status(400).json({ success: false, message: "There are no unpublished changes." });
+  const { values, error } = gam.clean(draft, gam.clone(gam.live));
+  if (error) return res.status(400).json({ success: false, message: error });
+  const list = gam.changes(gam.live, values);
+  await gam.publish(values, req.user.id);
+  await audit(req, "gamification.publish", { targetType: "settings", targetLabel: "Gamification", detail: { changes: list.map((c) => c.text) } });
+  res.json(await view(req));
+}));
+
+router.post("/gamification/discard", need("gamification", "edit"), wrap(async (req, res) => {
+  await gam.discardDraft();
+  await audit(req, "gamification.discard", { targetType: "settings", targetLabel: "Gamification" });
+  res.json(await view(req));
 }));
 
 module.exports = router;

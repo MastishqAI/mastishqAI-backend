@@ -1,5 +1,6 @@
 // Points, levels and badges screen: pure helpers (no database) plus the badge sync that reads real activity.
 const { LEVELS, levelInfo } = require("./xp");
+const gam = require("./gamification");
 
 // ---- badges (the six from the design). Each is earned from real activity, never typed in by hand. ----
 const BADGES = [
@@ -17,10 +18,15 @@ function badgeProgress(facts) {
     rookie: facts.clearedStages, skilled: facts.clearedStages, expert: facts.bestHardPct,
     mastermind: facts.topicsCleared, legend: facts.longestStreak, king: facts.level,
   };
-  return BADGES.map((b) => {
+  const builtin = BADGES.map((b) => {
     const c = current[b.key] || 0;
     return { key: b.key, name: b.name, desc: b.desc, current: c, target: b.target, met: c >= b.target, pct: Math.min(100, Math.round((c / b.target) * 100)), hint: b.hint(c) };
   });
+  // badges an admin added: earned on reaching a level, with their own picture
+  const lvl = facts.level || 0;
+  const custom = gam.live.badges.map((b) => ({ key: `c_${b.id}`, name: b.name, desc: `Reach Level ${b.afterLevel}`, current: lvl, target: b.afterLevel, met: lvl >= b.afterLevel,
+    pct: Math.min(100, Math.round((lvl / b.afterLevel) * 100)), hint: `Level ${Math.min(lvl, b.afterLevel)} of ${b.afterLevel}`, icon: b.icon }));
+  return [...builtin, ...custom];
 }
 
 // ---- levels list for the screen ----

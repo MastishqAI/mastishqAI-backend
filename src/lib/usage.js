@@ -1,6 +1,28 @@
 // AI usage: cost estimates, per-call logging and the daily limits that keep OpenAI spend under control.
 const { UsageLog, AiQuota, User } = require("../models");
 const { isPro } = require("./billing");
+const { flags, isPaused } = require("./flags");
+const { dailyBudgetInr, usdToInr } = require("./admin");
+
+// today's AI spend in US$, kept in memory (rebuilt from the log after a restart) so "pause at 100% of the daily budget" is cheap to check
+let spend = { day: "", usd: 0, loaded: false };
+const todayKey = () => new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
+async function spendToday() {
+  const d = todayKey();
+  if (spend.day !== d || !spend.loaded) {
+    const start = new Date(new Date(`${d}T00:00:00+05:30`).getTime());
+    const r = await UsageLog.aggregate([{ $match: { createdAt: { $gte: start } } }, { $group: { _id: null, usd: { $sum: "$costUsd" } } }]).catch(() => []);
+    spend = { day: d, usd: r[0]?.usd || 0, loaded: true };
+  }
+  return spend.usd;
+}
+// has today's spend reached the daily budget, with "pause AI automatically at 100%" on?
+async function overBudget() {
+  if (!flags.budget.autoPause) return false;
+  const budget = dailyBudgetInr();
+  if (!budget) return false;
+  return (await spendToday()) * usdToInr() >= budget;
+}
 
 // ESTIMATED US$ per 1M tokens (input / output). These are approximations: check OpenAI's pricing page and
 // override with the OPENAI_PRICES env var, e.g. {"gpt-4o-mini":[0.15,0.6]}.
@@ -24,12 +46,14 @@ function estimateCost(model, inputTokens = 0, outputTokens = 0, searches = 0) {
 const tokensOf = (u = {}) => ({ input: u.prompt_tokens ?? u.input_tokens ?? 0, output: u.completion_tokens ?? u.output_tokens ?? 0 });
 
 // fire-and-forget: logging must never slow down or break a learner's request
-function record(meter, model, usage, searches = 0) {
+function record(meter, model, usage, searches = 0, ms = 0) {
   if (!meter?.userId) return;
   const t = tokensOf(usage);
+  const usd = Number(estimateCost(model, t.input, t.output, searches).toFixed(6));
+  if (spend.loaded && spend.day === todayKey()) spend.usd += usd;
   UsageLog.create({
     userId: meter.userId, feature: meter.feature, model,
-    inputTokens: t.input, outputTokens: t.output, searches,
+    inputTokens: t.input, outputTokens: t.output, searches, ms: Math.max(0, Math.round(ms || 0)),
     costUsd: Number(estimateCost(model, t.input, t.output, searches).toFixed(6)),
   }).catch((e) => console.error("usage log failed:", e.message));
 }
@@ -60,7 +84,9 @@ async function consume(user, key, units = 1, now = Date.now()) {
     const doc = await AiQuota.findOneAndUpdate({ userId: user.id, day: dayKey(now) }, { $inc: { [key]: units } }, { upsert: true, new: true }).catch(() => null);
     return { ok: true, limit: null, used: doc?.[key] ?? units };
   }
-  const u = await User.findById(user.id).select("plan planExpiresAt").lean();
+  if ((isPaused() || (key !== "questions" && (await overBudget()))) && key !== "questions") return { ok: false, limit: 0, used: 0, remaining: 0, units, paused: true };   // an admin paused Ask AI for everyone
+  const u = await User.findById(user.id).select("plan planExpiresAt aiBlocked").lean();
+  if (u?.aiBlocked && key !== "questions") return { ok: false, limit: 0, used: 0, remaining: 0, units, blocked: true };   // an admin switched AI off for this learner
   const limit = limitFor(key, isPro(u, now));
   if (limit <= 0) return { ok: false, limit: 0, used: 0, remaining: 0, units };
   const where = { userId: user.id, day: dayKey(now) };
@@ -83,6 +109,8 @@ const WHAT = { questions: ["question", "questions"], chat: ["AI message", "AI me
 function limitMessage(key, r) {
   const o = typeof r === "number" ? { limit: r } : r || {};
   const name = WHAT[key][o.limit === 1 ? 0 : 1];
+  if (o.paused) return "AI is resting for a little while and will be back soon. Your daily allowance is not used.";
+  if (o.blocked) return "Mastishq AI is switched off for your account. Please contact support if you think this is a mistake.";
   if (!o.limit) return `${WHAT[key][1][0].toUpperCase()}${WHAT[key][1].slice(1)} are not included in your plan.`;
   if (key === "questions" && o.units > 1 && o.remaining > 0) return `This quiz needs ${o.units} questions but you only have ${o.remaining} left today (daily limit ${o.limit}). It resets at midnight (India time).`;
   return `You've used today's limit of ${o.limit} ${name}. It resets at midnight (India time).`;

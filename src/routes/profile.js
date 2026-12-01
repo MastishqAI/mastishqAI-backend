@@ -118,6 +118,7 @@ router.get("/export", wrap(async (req, res) => {
     Payment.find({ userId: uid }).select("orderId paymentId amount currency days status paidAt createdAt").lean(),
   ]);
   const body = { exportedAt: new Date().toISOString(), account: scrub(user), stats, pointsHistory: xp, stages: attempts, practices, mistakes, aiChats: chats, notifications: notes, supportQueries: tickets, uploadedFiles: materials, payments };
+  models.DataRequest.create({ kind: "export", source: "learner", name: user.name }).catch(() => {});
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Content-Disposition", `attachment; filename="mastishq-my-data.json"`);
   res.send(JSON.stringify(body, null, 2));
@@ -141,6 +142,7 @@ router.delete("/", wrap(async (req, res) => {
   }
   await User.updateMany({ referredBy: user._id }, { $unset: { referredBy: 1 } });
   await User.deleteOne({ _id: user._id });
+  await models.DataRequest.create({ kind: "deletion", source: "learner", name: user.name }).catch(() => {});
   clearCookie(res);
   res.json({ success: true });
 }));

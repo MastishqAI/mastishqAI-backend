@@ -38,12 +38,26 @@ const User = model("User", new Schema({
   status: { type: String, enum: ["active", "suspended"], default: "active", index: true },   // set from the admin panel
   suspendedAt: Date,
   suspendReason: String,
+  suspendCategory: String,                                // abuse | spam | cheating | fraud | other
+  suspendedUntil: Date,                                   // empty = until an admin lifts it; otherwise lifted automatically
+  // per-learner switches from the admin panel (Learner detail → Admin controls)
+  aiBlocked: { type: Boolean, default: false },           // Ask AI, web answers and file reading are switched off
+  hideFromBoard: { type: Boolean, default: false },       // left out of the public leaderboard
+  noReferralRewards: { type: Boolean, default: false },   // no invite rewards for this learner (as inviter or as friend)
+  referralHoldUntil: Date,                                // the invite reward is being reviewed until this time (fraud check: hold rewards)
+  referralBlocked: String,                                // why a fraud check stopped the invite reward, if it did
+  // deleting an account needs a second admin to approve the request
+  deletionRequestedAt: Date,
+  deletionRequestedBy: { type: ObjectId, ref: "User" },
+  deletionReason: String,
   adminRoleId: { type: ObjectId, ref: "AdminRole" },     // admins without one are Super Admins (full access)
+  adminAccessUntil: Date,                                // when this admin's role access ends (set from the role's "Access expires")
   // Pro is a monthly Razorpay subscription (auto-pay). planExpiresAt is how far the paid months reach.
   subscriptionId: String,
   subscriptionStatus: String,                            // created | authenticated | active | pending | halted | cancelled | completed | paused
   autopay: { type: Boolean, default: false },            // false once the learner cancels: Pro then ends at planExpiresAt
   autopayCancelledAt: Date,
+  couponCode: String,                                    // the discount code this learner subscribed with
 }, { timestamps: true }));
 
 // custom admin roles: which actions on which modules (see lib/permissions.js)
@@ -53,12 +67,17 @@ const AdminRole = model("AdminRole", new Schema({
   system: { type: Boolean, default: false },              // built-in template, cannot be edited or deleted
   permissions: { type: Schema.Types.Mixed, default: {} }, // { questions: ["view","edit"], ... }
   maskPii: { type: Boolean, default: true },
+  sessionHours: { type: Number, default: 0 },             // members must sign in again after this many hours (0 = no extra limit)
+  accessDays: { type: Number, default: 0 },               // a member's access to this role ends after this many days (0 = never)
+  deletedAt: Date,                                        // set when the role is deleted; it can be restored from "Deleted roles"
+  deletedBy: { type: ObjectId, ref: "User" },
   createdBy: { type: ObjectId, ref: "User" },
 }, { timestamps: true }));
 
 // a one-time link the Super Admin sends; the person signs in with Google and gets the role
 const AdminInvite = model("AdminInvite", new Schema({
   email: { type: String, lowercase: true, index: true },
+  name: String,                                           // who the Super Admin said this invite is for (optional)
   roleId: { type: ObjectId, ref: "AdminRole" },
   tokenHash: { type: String, unique: true },
   invitedBy: { type: ObjectId, ref: "User" },
@@ -116,6 +135,21 @@ const Payment = model("Payment", new Schema({
   refundedAt: Date,
   refundedBy: { type: ObjectId, ref: "User" },
   refundReason: String,
+  method: String,                       // how it was paid, as Razorpay reports it: upi | card | netbanking | wallet ...
+}, { timestamps: true }));
+
+// discount codes (Admin → Subscriptions → Offer & Discount)
+const Coupon = model("Coupon", new Schema({
+  code: { type: String, required: true, unique: true, uppercase: true, trim: true },
+  percent: { type: Number, required: true },            // % off every monthly charge while subscribed
+  label: String,
+  message: String,                                      // shown with the offer on the Plans screen
+  showOnPlans: { type: Boolean, default: true },
+  validUntil: Date,                                     // empty = no end date
+  maxUses: { type: Number, default: 0 },                // 0 = no limit
+  used: { type: Number, default: 0 },
+  active: { type: Boolean, default: true },
+  createdBy: { type: ObjectId, ref: "User" },
 }, { timestamps: true }));
 
 const Goal = model("Goal", new Schema({ name: String, description: String, order: Number }));
@@ -159,6 +193,9 @@ const UserStats = model("UserStats", new Schema({
   accuracy: { type: Number, default: 0 },
   avgMinutes: { type: Number, default: 0 },
   attemptCount: { type: Number, default: 0 },
+  dayAnswered: { type: Number, default: 0 },             // questions answered on dayAnsweredDate (India time), for the daily-goal rule
+  dayAnsweredDate: String,
+  goalPaidDate: String,                                  // the day the daily-goal points were last paid
 }, { timestamps: true }));
 
 const XpEvent = model("XpEvent", new Schema({
@@ -282,6 +319,15 @@ const Feedback = model("Feedback", new Schema({
   resolvedBy: { type: ObjectId, ref: "User" },
   resolvedAt: Date,
   resolution: String,
+  correction: String,                         // the corrected answer an admin published for this flag
+}, { timestamps: true }));
+
+// instructions the admin adds to the AI's built-in prompt for one feature (Mastishq AI → Prompt library)
+const Prompt = model("Prompt", new Schema({
+  name: { type: String, required: true },
+  feature: { type: String, enum: ["ask_why", "tutor", "steps"] },     // doubt chat | Ask AI | lost-marks diagnosis
+  description: String,
+  versions: [{ n: Number, text: String, status: { type: String, enum: ["live", "draft", "retired", "old"] }, by: String, at: { type: Date, default: Date.now } }],
 }, { timestamps: true }));
 
 // "Help & Support" queries raised from the app (attachments are stored on disk, never served publicly)
@@ -302,6 +348,7 @@ const usageSchema = new Schema({
   outputTokens: { type: Number, default: 0 },
   searches: { type: Number, default: 0 },
   costUsd: { type: Number, default: 0 },
+  ms: { type: Number, default: 0 },          // how long the OpenAI call took (for "Avg. response time" in the admin panel)
 }, { timestamps: true });
 usageSchema.index({ createdAt: -1 });
 const UsageLog = model("UsageLog", usageSchema);
@@ -338,8 +385,18 @@ const Chunk = model("Chunk", new Schema({
   createdAt: { type: Date, default: Date.now, expires: NINETY_DAYS },
 }));
 
+// A record of every data export and account deletion (for the DPDP register on Settings > Data & privacy)
+const DataRequest = model("DataRequest", new Schema({
+  kind: { type: String, enum: ["export", "deletion"], required: true, index: true },
+  source: { type: String, enum: ["learner", "admin"], default: "learner" },
+  name: String,                                         // the learner's name at that time (the account may be gone)
+  status: { type: String, enum: ["completed", "rejected"], default: "completed" },
+  requestedAt: { type: Date, default: Date.now },
+  completedAt: { type: Date, default: Date.now },
+}, { timestamps: true }));
+
 module.exports = {
-  UsageLog, AiQuota, Payment, Material, Chunk,
+  DataRequest, UsageLog, AiQuota, Payment, Coupon, Prompt, Material, Chunk,
   AuditLog, AdminRole, AdminInvite, Setting, BankQuestion,
   SupportTicket,
   Feedback,

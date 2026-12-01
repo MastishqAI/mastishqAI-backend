@@ -94,8 +94,11 @@ router.get("/streaks", wrap(async (req, res) => {
   res.json({ success: true, currentStreak: s?.currentStreak || 0, longestStreak: s?.longestStreak || 0, activeDays: days });
 }));
 
+// learners an admin hid from the board (and suspended ones) are left out
+const hiddenIds = () => User.find({ $or: [{ hideFromBoard: true }, ...(require("../lib/gamification").live.hideSuspended ? [{ status: "suspended" }] : [])] }).distinct("_id");
+
 async function ranked(limit) {
-  const rows = await UserStats.find().sort("-totalXp").limit(limit).populate("userId", "name").lean();
+  const rows = await UserStats.find({ userId: { $nin: await hiddenIds() } }).sort("-totalXp").limit(limit).populate("userId", "name").lean();
   return rows.map((r, i) => ({
     id: r.userId?._id, name: r.userId?.name || "Unknown",
     xp: r.totalXp, level: r.level, rank: i + 1,
@@ -104,7 +107,7 @@ async function ranked(limit) {
 
 router.get("/leaderboard", wrap(async (req, res) => {
   const data = (await ranked(10)).map((r) => ({ ...r, is_current_user: String(r.id) === req.user.id }));
-  const all = await UserStats.find().sort("-totalXp").select("userId totalXp").lean();
+  const all = await UserStats.find({ userId: { $nin: await hiddenIds() } }).sort("-totalXp").select("userId totalXp").lean();
   const idx = all.findIndex((s) => String(s.userId) === req.user.id);
   let rival = null;
   if (idx > 0) {

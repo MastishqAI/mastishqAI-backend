@@ -7,8 +7,10 @@ const { PLAN, isPro, extendExpiry, verifyCheckout, verifySubscription, verifyWeb
 const { LIMITS } = require("../lib/usage");
 const { patchFor, canSubscribe, autopayOn } = require("../lib/subscription");
 const rzp = require("../lib/razorpay");
+const coupons = require("../lib/coupons");
 
 const { configured, keyId, keySecret } = rzp;
+const { flags } = require("../lib/flags");
 
 // Credit one subscription payment exactly once (checkout verify and the webhook can both arrive for the same payment).
 async function creditCharge(userId, payment) {
@@ -16,7 +18,7 @@ async function creditCharge(userId, payment) {
   try {
     existing = await Payment.findOneAndUpdate(
       { paymentId: payment.id },
-      { $setOnInsert: { userId, orderId: `sub_${payment.id}`, paymentId: payment.id, amount: payment.amount || PLAN.amountPaise, currency: payment.currency || PLAN.currency, days: PLAN.days, status: "paid", paidAt: new Date() } },
+      { $setOnInsert: { userId, orderId: `sub_${payment.id}`, paymentId: payment.id, amount: payment.amount || PLAN.amountPaise, currency: payment.currency || PLAN.currency, days: PLAN.days, status: "paid", paidAt: new Date(), method: payment.method || undefined } },
       { upsert: true, new: false },
     );
   } catch (e) { if (e.code === 11000) return false; throw e; }       // inserted at the same moment by the other path
@@ -41,11 +43,11 @@ async function creditOrder(orderId, paymentId) {
 }
 
 // what the upgrade screens need; the key ID is public, the secret never leaves the server
-router.get("/config", (_req, res) => res.json({
-  success: true, enabled: configured(), keyId: configured() ? keyId() : null,
+router.get("/config", wrap(async (_req, res) => res.json({
+  success: true, enabled: configured() && flags.proEnabled, planName: flags.planName, offer: flags.proEnabled ? await coupons.featured() : null, keyId: configured() ? keyId() : null,
   amount: PLAN.amountPaise / 100, listAmount: PLAN.listPricePaise / 100, currency: PLAN.currency, days: PLAN.days, interval: "month", autopay: true,
   limits: { free: { ...LIMITS.free }, pro: { ...LIMITS.pro } },
-}));
+})));
 
 router.get("/status", auth, wrap(async (req, res) => {
   const u = await User.findById(req.user.id).select("plan planExpiresAt autopay subscriptionStatus autopayCancelledAt").lean();
@@ -53,14 +55,31 @@ router.get("/status", auth, wrap(async (req, res) => {
 }));
 
 // ---- monthly auto-pay ----
+// does this discount code work, and what would the monthly price be? (nothing is counted here)
+router.get("/coupon", auth, wrap(async (req, res) => {
+  const r = await coupons.check(req.query.code);
+  if (r.error) return res.status(404).json({ success: false, message: r.error });
+  res.json({ success: true, code: r.coupon.code, percent: r.coupon.percent, label: r.coupon.label || "", amount: r.amountPaise / 100, listAmount: PLAN.amountPaise / 100 });
+}));
+
 router.post("/subscribe", auth, wrap(async (req, res) => {
   if (!configured()) return res.status(503).json({ success: false, message: "Payments are not available yet." });
+  if (!flags.proEnabled) return res.status(503).json({ success: false, message: `${flags.planName} is not on sale right now. Please check back soon.` });
   const u = await User.findById(req.user.id).select("autopay subscriptionStatus");
   if (!canSubscribe(u)) return res.status(409).json({ success: false, message: "Auto-pay is already on for your account." });
-  const planId = await rzp.ensurePlan(PLAN.amountPaise);
-  const sub = await rzp.createSubscription(planId, req.user.id);
-  await User.updateOne({ _id: req.user.id }, { $set: { subscriptionId: sub.id, subscriptionStatus: "created", autopay: false }, $unset: { autopayCancelledAt: 1 } });
-  res.json({ success: true, subscriptionId: sub.id, keyId: keyId(), amount: PLAN.amountPaise, currency: PLAN.currency });
+  let amount = PLAN.amountPaise, code = null;
+  if (req.body?.coupon) {
+    const r = await coupons.redeem(req.body.coupon);            // reserves one use
+    if (r.error) return res.status(400).json({ success: false, message: r.error });
+    amount = r.amountPaise; code = r.coupon.code;
+  }
+  let sub;
+  try {
+    const planId = await rzp.ensurePlan(amount);
+    sub = await rzp.createSubscription(planId, req.user.id);
+  } catch (e) { if (code) await coupons.release(code); throw e; }   // the learner got nothing, so give the use back
+  await User.updateOne({ _id: req.user.id }, { $set: { subscriptionId: sub.id, subscriptionStatus: "created", autopay: false, couponCode: code }, $unset: { autopayCancelledAt: 1 } });
+  res.json({ success: true, subscriptionId: sub.id, keyId: keyId(), amount, currency: PLAN.currency, coupon: code });
 }));
 
 // called by the browser after Razorpay Checkout succeeds; the signature proves Razorpay (not the user) says the first payment went through
@@ -69,9 +88,9 @@ router.post("/verify-subscription", auth, wrap(async (req, res) => {
   if (!verifySubscription(keySecret(), paymentId, subId, sig)) return res.status(400).json({ success: false, message: "Payment could not be verified." });
   const u = await User.findOne({ _id: req.user.id, subscriptionId: subId }).select("_id").lean();
   if (!u) return res.status(404).json({ success: false, message: "Subscription not found." });
-  let amount = PLAN.amountPaise;
-  try { const p = await rzp.fetchPayment(paymentId); if (p?.amount) amount = p.amount; } catch { /* the signature already proves it; use the plan price */ }
-  await creditCharge(req.user.id, { id: paymentId, amount, currency: PLAN.currency });
+  let amount = PLAN.amountPaise, method;
+  try { const p = await rzp.fetchPayment(paymentId); if (p?.amount) amount = p.amount; method = p?.method; } catch { /* the signature already proves it; use the plan price */ }
+  await creditCharge(req.user.id, { id: paymentId, amount, currency: PLAN.currency, method });
   await User.updateOne({ _id: req.user.id }, { $set: { subscriptionStatus: "active", autopay: true } });
   const fresh = await User.findById(req.user.id).select("plan planExpiresAt autopay").lean();
   res.json({ success: true, plan: isPro(fresh) ? "pro" : "free", planExpiresAt: fresh?.planExpiresAt, autopay: !!fresh?.autopay });

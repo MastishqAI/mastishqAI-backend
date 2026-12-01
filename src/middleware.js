@@ -13,8 +13,8 @@ async function userState(id) {
   const hit = states.get(id);
   if (hit && hit.at > Date.now() - STATE_TTL) return hit.v;
   const { User } = require("./models");
-  const u = await User.findById(id).select("role status adminRoleId").lean();
-  const v = u ? { role: u.role, status: u.status || "active", adminRoleId: u.adminRoleId ? String(u.adminRoleId) : null } : null;
+  const u = await User.findById(id).select("role status adminRoleId adminAccessUntil").lean();
+  const v = u ? { role: u.role, status: u.status || "active", adminRoleId: u.adminRoleId ? String(u.adminRoleId) : null, accessUntil: u.adminAccessUntil || null } : null;
   states.set(id, { v, at: Date.now() });
   if (states.size > 5000) states.clear();
   return v;
@@ -33,6 +33,7 @@ async function auth(req, res, next) {
     const st = await userState(decoded.id);
     if (!st) return res.status(401).json({ success: false, message: "Invalid or expired token" });
     if (st.status === "suspended") return res.status(403).json({ success: false, code: "suspended", message: "This account has been suspended. Please contact support." });
+    if (st.role === "admin" && st.accessUntil && new Date(st.accessUntil).getTime() <= Date.now()) return res.status(403).json({ success: false, code: "access_expired", message: "Your admin access has ended. Ask the Super Admin to renew it." });
     req.user = { id: decoded.id, role: st.role, adminRoleId: st.adminRoleId };
     next();
   } catch (e) { next(e); }
@@ -46,8 +47,8 @@ async function permsFor(adminRoleId) {
   const hit = roleCache.get(adminRoleId);
   if (hit && hit.at > Date.now() - STATE_TTL) return hit.perms;
   const { AdminRole } = require("./models");
-  const r = await AdminRole.findById(adminRoleId).select("permissions maskPii").lean();
-  const perms = r ? r.permissions || {} : {};          // a deleted role gives no access
+  const r = await AdminRole.findById(adminRoleId).select("permissions maskPii deletedAt").lean();
+  const perms = r && !r.deletedAt ? r.permissions || {} : {};          // a deleted role gives no access (restoring it gives access back)
   roleCache.set(adminRoleId, { perms, mask: !!r?.maskPii, at: Date.now() });
   return perms;
 }

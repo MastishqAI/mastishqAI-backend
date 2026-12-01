@@ -22,7 +22,8 @@ router.use(auth);
 // questions / points each / pass mark (marks)
 const { STAGES: RULES, passMarkFor, computeResult, marksLostBySubtopic } = require("../lib/scoring");
 // local shape used below: q = questions, pts = marks per question
-const STAGES = Object.fromEntries(Object.entries(RULES).map(([k, v]) => [k, { q: v.questions, pts: v.pointsEach, next: v.next, label: v.label }]));
+// (pts is read live, so a published change to the marks per answer reaches the next quiz without a restart)
+const STAGES = Object.fromEntries(Object.entries(RULES).map(([k, v]) => [k, { q: v.questions, get pts() { return v.pointsEach; }, next: v.next, label: v.label }]));
 
 const mkKey = (text) => crypto.createHash("md5").update(text.trim().toLowerCase()).digest("hex");
 
@@ -169,9 +170,11 @@ router.post("/attempts/:attemptId/finish", wrap(async (req, res) => {
     // points + badge
     let stats = await UserStats.findOne({ userId: req.user.id });
     const hadBadge = stats?.badges?.includes("Rookie");
-    let earned = a.stage === "diagnostic" ? 50 : a.score;
-    if (a.cleared && a.stage === "easy" && !hadBadge) { a.badge = "Rookie"; earned += 20; }
-    if (a.stage === "diagnostic" && !stats?.diagnosticDone) earned = 50;
+    const gp = require("../lib/gamification").live;            // the published Points rules
+    const diagnosticPts = gp.active.diagnostic ? gp.points.diagnostic : 0;
+    let earned = a.stage === "diagnostic" ? diagnosticPts : a.score;
+    if (a.cleared && a.stage === "easy" && !hadBadge) { a.badge = "Rookie"; earned += gp.active.firstStage ? gp.points.firstStage : 0; }
+    if (a.stage === "diagnostic" && !stats?.diagnosticDone) earned = diagnosticPts;
     a.earned = earned;
     stats = await awardXp(req.user.id, a.stage === "diagnostic" ? "diagnostic" : "practice", earned, { attemptId: a._id });
     if (a.badge) stats.badges.push(a.badge);
@@ -182,6 +185,7 @@ router.post("/attempts/:attemptId/finish", wrap(async (req, res) => {
     stats.attemptCount += 1;
     stats.avgMinutes = Math.round(((stats.avgMinutes * (stats.attemptCount - 1)) + a.timeSec / 60) / stats.attemptCount);
     await stats.save();
+    try { await require("../lib/xp").dailyGoal(req.user.id, a.questions.length); } catch (e) { console.error("daily goal failed:", e.message); }
 
     // stage bookkeeping
     if (p && p.stages[a.stage]) {
