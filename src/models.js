@@ -261,6 +261,7 @@ const attemptQuestion = new Schema({
   text: String, options: [String], correctIndex: Number, explanation: String, subtopic: String,
   source: String,
   steps: Schema.Types.Mixed,
+  tr: Schema.Types.Mixed,          // cached translations { hi: { text, options }, bn: ..., mr: ... }
   selectedIndex: { type: Number, default: null },
   correct: { type: Boolean, default: null },
   timeSec: { type: Number, default: 0 },

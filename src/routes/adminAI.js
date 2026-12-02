@@ -17,7 +17,7 @@ const okId = (id) => mongoose.isValidObjectId(id);
 const short = (n = "") => { const w = String(n).trim().split(/\s+/).filter(Boolean); return w.length ? `${w[0]}${w.length > 1 ? ` ${w[w.length - 1][0]}.` : ""}` : "Learner"; };
 const clip = (t = "", n = 140) => { const s = String(t).replace(/\s+/g, " ").trim(); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
 const CHAT = ["tutor", "ask_why"];
-const FEATURE = { ask_why: ["In-question doubt chat", "messageSquare"], tutor: ["Ask AI (open chat)", "sparkles"], steps: ["Lost-marks diagnosis", "target"], similar: ["Weak-spot set generation", "zap"], quiz: ["Question generation", "bookOpen"], verify: ["Answer check", "check"], upload: ["File reading", "upload"] };
+const FEATURE = { ask_why: ["In-question doubt chat", "messageSquare"], tutor: ["Ask AI (open chat)", "sparkles"], steps: ["Lost-marks diagnosis", "target"], similar: ["Weak-spot set generation", "zap"], quiz: ["Question generation", "bookOpen"], verify: ["Answer check", "check"], upload: ["File reading", "upload"], translate: ["Question translation", "bookOpen"] };
 const FLAG_KINDS = ["report_answer", "not_helpful"];
 const FLAG_LABEL = { report_answer: "Reported answer", not_helpful: "Thumbs down" };
 const monthStart = () => { const d = new Date(Date.now() + 5.5 * 3600e3); d.setUTCHours(0, 0, 0, 0); d.setUTCDate(1); return new Date(d.getTime() - 5.5 * 3600e3); };

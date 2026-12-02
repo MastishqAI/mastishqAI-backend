@@ -302,6 +302,26 @@ async function explainSteps({ question, options, correctIndex, userIndex, detail
   } catch (err) { console.error("AI steps failed:", err.message); return fallback; }
 }
 
+// Translate quiz questions (text + options, same order) into Hindi, Bengali or Marathi. Returns null if it cannot be done reliably.
+const LANG_NAMES = { hi: "Hindi", bn: "Bengali", mr: "Marathi" };
+async function translateQuestions({ items, lang, meter }) {
+  if (!client || !LANG_NAMES[lang] || !items.length) return null;
+  try {
+    const res = await client.chat.completions.create({
+      model, response_format: { type: "json_object" }, temperature: 0.2,
+      messages: [
+        { role: "system", content: `You translate exam questions into ${LANG_NAMES[lang]}. Reply ONLY with JSON: {"items":[{"text":string,"options":[string,...]}]} with exactly the same number of items and options, in the same order. Translate faithfully and keep it natural for students. Keep numbers, formulas, units, code, proper names, abbreviations and article/section numbers unchanged. Never reorder, merge or drop options.` },
+        { role: "user", content: JSON.stringify({ items }) },
+      ],
+    });
+    track(meter, model, res);
+    const out = JSON.parse(res.choices[0].message.content).items;
+    if (!Array.isArray(out) || out.length !== items.length) return null;
+    const clean = out.map((x, i) => ({ text: String(x?.text || "").trim(), options: Array.isArray(x?.options) ? x.options.map((o) => String(o ?? "").trim()) : [] }));
+    return clean.every((x, i) => x.text && x.options.length === items[i].options.length && x.options.every(Boolean)) ? clean : null;
+  } catch (err) { console.error("AI translate failed:", err.message); return null; }
+}
+
 // Chat about ONE question. The answer is grounded with a forced web search, so the "sources"
 // are real pages the model actually looked at (never text the model made up).
 const cleanUrl = (u) => { try { const x = new URL(u); x.searchParams.delete("utm_source"); return x.toString(); } catch { return u; } };
@@ -363,4 +383,4 @@ async function askAboutQuestion({ ctx, history, message, meter, webSearch = fals
   }
 }
 
-module.exports = { analyzeMaterial, transcribeImage, transcribePdf, embed, verifyQuestions, explainSteps, askAboutQuestion, generateQuestions, generateQuiz, similarQuestion, tutorReply, aiEnabled };
+module.exports = { analyzeMaterial, transcribeImage, transcribePdf, embed, verifyQuestions, explainSteps, translateQuestions, askAboutQuestion, generateQuestions, generateQuiz, similarQuestion, tutorReply, aiEnabled };

@@ -6,7 +6,7 @@ const { rewardReferral } = require("../lib/referral");
 const crypto = require("crypto");
 const { Practice, StageAttempt, Mistake, UserStats, User, Notification, Feedback } = require("../models");
 const { auth, wrap } = require("../middleware");
-const { generateQuestions, explainSteps, askAboutQuestion } = require("../lib/ai");
+const { generateQuestions, explainSteps, translateQuestions, askAboutQuestion } = require("../lib/ai");
 const { awardXp, levelInfo } = require("../lib/xp");
 const { consume, refund, limitMessage } = require("../lib/usage");
 
@@ -342,6 +342,22 @@ router.get("/attempts/:attemptId/questions/:qid/steps", wrap(async (req, res) =>
     await a.save();
   }
   res.json({ success: true, mode, steps: q.steps[mode] });
+}));
+
+// translate the whole quiz (question + options) into Hindi, Bengali or Marathi; kept on the attempt so each language is generated once
+router.post("/attempts/:attemptId/translate", wrap(async (req, res) => {
+  const lang = String(req.body.lang || "");
+  if (!["hi", "bn", "mr"].includes(lang)) return res.status(400).json({ success: false, message: "Choose Hindi, Bengali or Marathi." });
+  const a = await StageAttempt.findOne({ _id: req.params.attemptId, userId: req.user.id });
+  if (!a) return res.status(404).json({ success: false, message: "Attempt not found" });
+  const todo = a.questions.filter((q) => !q.tr?.[lang]);
+  if (todo.length) {
+    const out = await translateQuestions({ items: todo.map((q) => ({ text: q.text, options: q.options })), lang, meter: { userId: req.user.id, feature: "translate" } });
+    if (!out) return res.status(502).json({ success: false, message: "We couldn't translate this quiz just now. Please try again or stay on English." });
+    todo.forEach((q, i) => { q.tr = { ...(q.tr || {}), [lang]: out[i] }; q.markModified("tr"); });
+    await a.save();
+  }
+  res.json({ success: true, lang, translations: Object.fromEntries(a.questions.map((q) => [String(q._id), q.tr[lang]])) });
 }));
 
 // chat about this one question
