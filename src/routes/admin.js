@@ -133,7 +133,7 @@ async function learnerWhere(req, piiOk) {
   return { where, base };
 }
 
-const rowOf = (u, s, piiOk) => {
+const rowOf = (u, s, piiOk, me) => {
   const last = s?.lastActiveDate ? new Date(`${s.lastActiveDate}T12:00:00Z`) : null;
   const pts = s?.totalXp || 0, lvl = levelInfo(pts).level;
   return {
@@ -141,9 +141,10 @@ const rowOf = (u, s, piiOk) => {
     pro: !!(u.plan === "pro" && u.planExpiresAt && new Date(u.planExpiresAt) > new Date()),
     level: lvl, levelName: LEVEL_NAMES[lvl] || "", points: pts, streak: s?.currentStreak || 0,
     accuracy: s?.accuracy ? Math.round(s.accuracy) : null, lastActive: last, status: statusOf(u, last), joined: u.createdAt,
+    ...(u.deletionRequestedAt ? { deletion: { at: u.deletionRequestedAt, byMe: String(u.deletionRequestedBy || "") === String(me || "") } } : {}),
   };
 };
-const LIST_FIELDS = "name email phone picture goalName plan planExpiresAt status onboarded createdAt deletionRequestedAt";
+const LIST_FIELDS = "name email phone picture goalName plan planExpiresAt status onboarded createdAt deletionRequestedAt deletionRequestedBy";
 
 router.get("/learners", need("learners"), wrap(async (req, res) => {
   const piiOk = allows(req.perms, "learner_pii", "view");
@@ -162,7 +163,7 @@ router.get("/learners", need("learners"), wrap(async (req, res) => {
     success: true, total, page, pages: Math.max(1, Math.ceil(total / limit)), limit,
     counts: { all, active: all - suspended - deletion, suspended, deletion }, exams: exams.sort(),
     levels: LEVELS.map((l) => ({ level: l.n, name: LEVEL_NAMES[l.n] })),
-    learners: rows.map((u) => rowOf(u, stats.find((x) => String(x.userId) === String(u._id)), piiOk)),
+    learners: rows.map((u) => rowOf(u, stats.find((x) => String(x.userId) === String(u._id)), piiOk, req.user.id)),
   });
 }));
 
