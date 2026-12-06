@@ -1,7 +1,7 @@
 // Admin panel API. Everything here needs a signed-in admin; every change is written to the audit log.
 const router = require("express").Router();
 const mongoose = require("mongoose");
-const { User, UserStats, XpEvent, Payment, UsageLog, AiQuota, Feedback, SupportTicket, Conversation, AuditLog, RefreshToken, StageAttempt, DataRequest } = require("../models");
+const { User, UserStats, XpEvent, Payment, UsageLog, AiQuota, Feedback, SupportTicket, Conversation, AuditLog, RefreshToken, StageAttempt, DataRequest, BankQuestion } = require("../models");
 const { auth, requireRole, wrap, forgetUser, need } = require("../middleware");
 const { allows } = require("../lib/permissions");
 const { revokeAllFor } = require("../lib/session");
@@ -39,7 +39,7 @@ function statusOf(u, lastActive) {
 const deviceOf = (ua = "") => (/Android/i.test(ua) ? "Android" : /iPhone|iPad|iOS/i.test(ua) ? "iOS" : /Windows/i.test(ua) ? "Windows" : /Mac OS/i.test(ua) ? "Mac" : /Linux/i.test(ua) ? "Linux" : "");
 
 // ---------- A.1 Dashboard ----------
-router.get("/overview", need("dashboard"), wrap(async (req, res) => {
+async function overviewData(req) {
   const n = periodDays(req.query.days);
   const now = Date.now();
   const since = new Date(now - n * DAY), before = new Date(now - 2 * n * DAY);
@@ -48,7 +48,7 @@ router.get("/overview", need("dashboard"), wrap(async (req, res) => {
   const students = { role: "student" };
 
   const [total, joined, joinedBefore, pro, activeToday, paidNow, paidBefore, openReports, openTickets, flaggedToday,
-    convosToday, aiToday, rated, weeklySignups, weeklyActive, byExam, audits, newest, avgMsRow, genRow] = await Promise.all([
+    convosToday, aiToday, rated, weeklySignups, weeklyActive, byExam, audits, newest, avgMsRow, genRow, qToday, autopayN, expiredN] = await Promise.all([
     User.countDocuments(students),
     User.countDocuments({ ...students, createdAt: { $gte: since } }),
     User.countDocuments({ ...students, createdAt: { $gte: before, $lt: since } }),
@@ -71,6 +71,9 @@ router.get("/overview", need("dashboard"), wrap(async (req, res) => {
     User.find(students).sort("-createdAt").limit(5).select("name email goalName onboarded status createdAt plan planExpiresAt picture").lean(),
     UsageLog.aggregate([{ $match: { createdAt: { $gte: todayStart }, ms: { $gt: 0 } } }, { $group: { _id: null, avg: { $avg: "$ms" } } }]),
     AiQuota.aggregate([{ $match: { day: dayKey() } }, { $group: { _id: null, n: { $sum: "$questions" } } }]),
+    UserStats.aggregate([{ $match: { dayAnsweredDate: new Date(now + 5.5 * 3600e3).toISOString().slice(0, 10) } }, { $group: { _id: null, n: { $sum: "$dayAnswered" } } }]),
+    User.countDocuments({ ...students, autopay: true, ...activePro() }),
+    User.countDocuments({ ...students, plan: "pro", planExpiresAt: { $gte: new Date(now - 30 * DAY), $lt: new Date() } }),
   ]);
 
   const week = (rows) => Array.from({ length: 12 }, (_, i) => rows.find((r) => (r._id?.w ?? r._id) === i)?.n || 0);
@@ -81,9 +84,12 @@ router.get("/overview", need("dashboard"), wrap(async (req, res) => {
   const piiOk = allows(req.perms, "learner_pii", "view");
   const revenue = rupees(sum(paidNow)), revenueBefore = rupees(sum(paidBefore));
 
-  res.json({
+  return {
     success: true, days: n,
     kpis: {
+      mrr: autopayN * rupees(PLAN.amountPaise),
+      questionsToday: qToday[0]?.n || 0,
+      churn: { n: expiredN, pct: pro + expiredN ? Math.round((expiredN / (pro + expiredN)) * 1000) / 10 : 0 },
       learners: { total, joined, change: pctChange(joined, joinedBefore) },
       activeToday: { n: activeToday, pctOfAll: total ? Math.round((activeToday / total) * 1000) / 10 : 0 },
       pro: { n: pro, pctOfAll: total ? Math.round((pro / total) * 1000) / 10 : 0 },
@@ -101,7 +107,43 @@ router.get("/overview", need("dashboard"), wrap(async (req, res) => {
       return { id: u._id, name: u.name, email: piiOk ? u.email : maskEmail(u.email), picture: u.picture || null, exam: u.goalName || "", pro: !!(u.plan === "pro" && u.planExpiresAt && new Date(u.planExpiresAt) > new Date()),
         diagnostic: s?.diagnosticDone ? `Done · ${Math.round(s.accuracy || 0)}%` : "Not started", joined: u.createdAt, status: statusOf(u, null) === "new" ? "new" : u.status === "suspended" ? "suspended" : "active" };
     }),
-  });
+  };
+}
+router.get("/overview", need("dashboard"), wrap(async (req, res) => res.json(await overviewData(req))));
+
+// the dashboard numbers as an Excel file (Export report)
+router.get("/overview-export", need("dashboard"), wrap(async (req, res) => {
+  const d = await overviewData(req), k = d.kpis;
+  const rows = [
+    ["Total learners", k.learners.total], [`New learners, last ${d.days} days`, k.learners.joined], ["Daily active learners", k.activeToday.n], ["Pro subscribers", k.pro.n],
+    [`Revenue, last ${d.days} days (INR)`, k.revenue.amount], ["Monthly recurring revenue (INR)", k.mrr], ["Questions attempted today", k.questionsToday], ["AI calls today", k.aiCallsToday],
+    ["Learners who stopped paying, last 30 days", k.churn.n], ["Open reports", k.openReports.n], ["Open support tickets", k.openReports.tickets],
+    ...d.exams.map((e) => [`Learners targeting ${e.name}`, e.n]),
+  ].map(([metric, value]) => ({ metric, value }));
+  await audit(req, "dashboard.export", { targetType: "dashboard", targetLabel: `Last ${d.days} days` });
+  res.setHeader("Content-Type", "application/vnd.ms-excel; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="dashboard-report-${new Date().toISOString().slice(0, 10)}.xls"`);
+  res.send(toXls(rows, [["Metric", "metric"], ["Value", "value"]], "Dashboard"));
+}));
+
+// the search box in the top bar: learners, admins and questions in one go (each group only if the role may see it)
+router.get("/search", wrap(async (req, res) => {
+  const q = String(req.query.q || "").trim().slice(0, 60);
+  const out = { success: true, learners: [], admins: [], questions: [] };
+  if (q.length < 2) return res.json(out);
+  const rx = new RegExp(escapeRegex(q), "i");
+  const piiOk = allows(req.perms, "learner_pii", "view");
+  if (allows(req.perms, "learners", "view")) {
+    const where = { role: "student", $or: piiOk ? [{ name: rx }, { email: rx }] : [{ name: rx }] };
+    out.learners = (await User.find(where).sort("-createdAt").limit(5).select("name email picture").lean()).map((u) => ({ id: u._id, name: u.name, sub: piiOk ? u.email : maskEmail(u.email), picture: u.picture || null }));
+  }
+  if (req.perms === null) {
+    out.admins = (await User.find({ role: "admin", $or: [{ name: rx }, { email: rx }] }).limit(5).select("name email picture").lean()).map((u) => ({ id: u._id, name: u.name, sub: u.email, picture: u.picture || null }));
+  }
+  if (allows(req.perms, "questions", "view")) {
+    out.questions = (await BankQuestion.find({ text: rx }).sort("-updatedAt").limit(5).select("text subject").lean()).map((x) => ({ id: x._id, name: String(x.text).slice(0, 90), sub: x.subject || "" }));
+  }
+  res.json(out);
 }));
 
 // ---------- A.3 Learners list ----------
@@ -171,7 +213,9 @@ router.get("/learners", need("learners"), wrap(async (req, res) => {
 router.get("/learners-export", need("learners", "export"), wrap(async (req, res) => {
   const piiOk = allows(req.perms, "learner_pii", "view");
   const { where } = await learnerWhere(req, piiOk);
-  const rows = await User.find(where).sort("-createdAt").limit(20000).select(LIST_FIELDS).lean();
+  // only the learners ticked in the list, when ids are given
+  const ids = String(req.query.ids || "").split(",").filter((x) => /^[a-fd]{24}$/i.test(x)).slice(0, 500);
+  const rows = await User.find(ids.length ? { $and: [where, { _id: { $in: ids } }] } : where).sort("-createdAt").limit(20000).select(LIST_FIELDS).lean();
   const stats = await UserStats.find({ userId: { $in: rows.map((r) => r._id) } }).select("userId totalXp currentStreak accuracy lastActiveDate").lean();
   const byId = new Map(stats.map((s) => [String(s.userId), s]));
   const data = rows.map((u) => rowOf(u, byId.get(String(u._id)), piiOk));

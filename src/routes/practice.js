@@ -13,7 +13,7 @@ const { consume, refund, limitMessage } = require("../lib/usage");
 // 429 helper: take one unit of today's limit or answer the request with a friendly message
 async function takeUnit(req, res, key, units = 1) {
   const u = await consume(req.user, key, units);
-  if (!u.ok) { res.status(429).json({ success: false, limitReached: key, message: limitMessage(key, u) }); return false; }
+  if (!u.ok) { res.status(429).json({ success: false, limitReached: key, paused: !!u.paused, message: limitMessage(key, u) }); return false; }
   return true;
 }
 

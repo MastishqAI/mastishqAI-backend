@@ -3,12 +3,13 @@ const { Conversation, Quiz, Material } = require("../models");
 const { buildContext } = require("../lib/rag");
 const { auth, wrap } = require("../middleware");
 const { generateQuiz, tutorReply, aiEnabled } = require("../lib/ai");
+const { flags, isPaused } = require("../lib/flags");
 const { awardXp } = require("../lib/xp");
 const { consume, refund, limitMessage, snapshot } = require("../lib/usage");
 
 async function takeUnit(req, res, key, units = 1) {
   const u = await consume(req.user, key, units);
-  if (!u.ok) { res.status(429).json({ success: false, limitReached: key, message: limitMessage(key, u) }); return false; }
+  if (!u.ok) { res.status(429).json({ success: false, limitReached: key, paused: !!u.paused, message: limitMessage(key, u) }); return false; }
   return true;
 }
 
@@ -16,7 +17,8 @@ router.use(auth);
 
 router.get("/usage", wrap(async (req, res) => res.json({ success: true, usage: await snapshot(req.user) })));
 
-router.get("/status", (_req, res) => res.json({ success: true, aiEnabled: aiEnabled() }));
+// paused = an admin switched doubt chat off for everyone (Mastishq AI > Pause doubt chat); the app shows the "AI is resting" screen
+router.get("/status", (_req, res) => res.json({ success: true, aiEnabled: aiEnabled(), paused: isPaused(), pausedUntil: isPaused() ? flags.aiPausedUntil || null : null }));
 
 // one-shot question
 router.post("/ask", wrap(async (req, res) => {

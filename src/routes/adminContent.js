@@ -8,7 +8,7 @@ const { allows } = require("../lib/permissions");
 const { paging, escapeRegex } = require("../lib/admin");
 const { cleanQuestion, parseImport, DIFFICULTY, STATUSES } = require("../lib/bank");
 const { getSubjects, saveSubjects, cleanSubjects } = require("../lib/settings");
-const { toCsv } = require("../lib/csv");
+const { toCsv, toXls } = require("../lib/csv");
 
 const okId = (id) => mongoose.isValidObjectId(id);
 const short = (n = "") => { const w = String(n).trim().split(/\s+/).filter(Boolean); return w.length ? `${w[0]}${w.length > 1 ? ` ${w[w.length - 1][0]}.` : ""}` : "Learner"; };
@@ -100,10 +100,10 @@ router.get("/questions", need("questions"), wrap(async (req, res) => {
 router.get("/questions/export", need("questions", "export"), wrap(async (req, res) => {
   const rows = await BankQuestion.find(bankFilter(req.query)).sort("subject topic").limit(5000).lean();
   await audit(req, "question.export", { targetType: "question", detail: { rows: rows.length } });
-  res.setHeader("Content-Type", "text/csv; charset=utf-8");
-  res.setHeader("Content-Disposition", `attachment; filename="question-bank-${new Date().toISOString().slice(0, 10)}.csv"`);
-  res.send(toCsv(rows, [["text", "text"], ["optionA", (r) => r.options?.[0]], ["optionB", (r) => r.options?.[1]], ["optionC", (r) => r.options?.[2]], ["optionD", (r) => r.options?.[3]],
-    ["correct", (r) => "ABCD"[r.correctIndex]], ["explanation", "explanation"], ["subject", "subject"], ["topic", "topic"], ["difficulty", "difficulty"], ["language", "language"], ["status", "status"]]));
+  res.setHeader("Content-Type", "application/vnd.ms-excel; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="question-bank-${new Date().toISOString().slice(0, 10)}.xls"`);
+  res.send(toXls(rows, [["text", "text"], ["optionA", (r) => r.options?.[0]], ["optionB", (r) => r.options?.[1]], ["optionC", (r) => r.options?.[2]], ["optionD", (r) => r.options?.[3]],
+    ["correct", (r) => "ABCD"[r.correctIndex]], ["explanation", "explanation"], ["subject", "subject"], ["topic", "topic"], ["difficulty", "difficulty"], ["language", "language"], ["status", "status"]], "Question bank"));
 }));
 
 router.post("/questions/import", need("questions", "create"), wrap(async (req, res) => {
