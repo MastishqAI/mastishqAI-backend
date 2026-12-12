@@ -152,7 +152,8 @@ const Coupon = model("Coupon", new Schema({
   createdBy: { type: ObjectId, ref: "User" },
 }, { timestamps: true }));
 
-const Goal = model("Goal", new Schema({ name: String, description: String, order: Number }));
+// subjects: what a learner can pick under this goal (Admin > Subjects); custom: created in the admin panel instead of pre-made
+const Goal = model("Goal", new Schema({ name: String, description: String, order: Number, custom: { type: Boolean, default: false }, subjects: { type: [String], default: undefined } }));
 const Subject = model("Subject", new Schema({ name: String, icon: String, description: String }));
 const Topic = model("Topic", new Schema({
   subjectId: { type: ObjectId, ref: "Subject", index: true },

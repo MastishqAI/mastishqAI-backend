@@ -1,64 +1,82 @@
 // Content: subjects, the question bank and learner reports.
 const router = require("express").Router();
 const mongoose = require("mongoose");
-const { User, BankQuestion, Feedback, StageAttempt } = require("../models");
+const { User, Goal, BankQuestion, Feedback, StageAttempt } = require("../models");
 const { wrap, need } = require("../middleware");
 const { audit } = require("../lib/audit");
 const { allows } = require("../lib/permissions");
 const { paging, escapeRegex } = require("../lib/admin");
 const { cleanQuestion, parseImport, DIFFICULTY, STATUSES } = require("../lib/bank");
-const { getSubjects, saveSubjects, cleanSubjects } = require("../lib/settings");
+const { ensureGoalSubjects, cleanName } = require("../lib/goalSubjects");
 const { toCsv, toXls } = require("../lib/csv");
 
 const okId = (id) => mongoose.isValidObjectId(id);
 const short = (n = "") => { const w = String(n).trim().split(/\s+/).filter(Boolean); return w.length ? `${w[0]}${w.length > 1 ? ` ${w[w.length - 1][0]}.` : ""}` : "Learner"; };
 const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 
-// ---------- subjects ----------
+// ---------- goals and their subjects ----------
+// A learner picks a goal first, then the subjects under it. Goals are pre-made (seeded) or custom (created here).
+const goalOut = (g) => ({ id: g._id, name: g.name, description: g.description || "", custom: !!g.custom, subjects: g.subjects || [] });
+
 router.get("/subjects", need("subjects"), wrap(async (req, res) => {
-  const list = await getSubjects();
-  const [learners, bank] = await Promise.all([
-    User.aggregate([{ $match: { role: "student" } }, { $unwind: "$subjects" }, { $group: { _id: "$subjects", n: { $sum: 1 } } }]),
-    BankQuestion.aggregate([{ $group: { _id: "$subject", n: { $sum: 1 } } }]),
-  ]);
-  res.json({ success: true, subjects: list.map((name) => ({ name, learners: learners.find((l) => same(l._id, name))?.n || 0, questions: bank.find((b) => same(b._id, name))?.n || 0 })) });
+  const goals = (await ensureGoalSubjects()).map(goalOut);
+  res.json({ success: true, goals, totalSubjects: goals.reduce((n, g) => n + g.subjects.length, 0) });
 }));
 
-router.post("/subjects", need("subjects", "create"), wrap(async (req, res) => {
-  const list = await getSubjects();
-  const { subjects, error } = cleanSubjects([...list, req.body.name]);
+router.post("/goals", need("subjects", "create"), wrap(async (req, res) => {
+  const { value, error } = cleanName(req.body.name, 60, "The goal name");
   if (error) return res.status(400).json({ success: false, message: error });
-  if (subjects.length === list.length) return res.status(409).json({ success: false, message: "That subject already exists." });
-  await saveSubjects(subjects, req.user.id);
-  await audit(req, "subject.create", { targetType: "subject", targetLabel: String(req.body.name).trim() });
+  const description = String(req.body.description || "").replace(/\s+/g, " ").trim().slice(0, 140);
+  const goals = await Goal.find().select("name order").lean();
+  if (goals.some((g) => same(g.name, value))) return res.status(409).json({ success: false, message: "A goal with that name already exists." });
+  const g = await Goal.create({ name: value, description, order: Math.max(0, ...goals.map((x) => x.order || 0)) + 1, custom: true, subjects: [] });
+  await audit(req, "goal.create", { targetType: "goal", targetLabel: value });
+  res.status(201).json({ success: true, goal: goalOut(g.toObject()) });
+}));
+
+async function goalOr404(req, res, id = req.body?.goalId ?? req.query?.goalId) {
+  const g = okId(id) ? await Goal.findById(id) : null;
+  if (!g) { res.status(404).json({ success: false, message: "Goal not found." }); return null; }
+  if (!g.subjects) { await ensureGoalSubjects(); return Goal.findById(id); }
+  return g;
+}
+
+router.post("/subjects", need("subjects", "create"), wrap(async (req, res) => {
+  const g = await goalOr404(req, res); if (!g) return;
+  const { value, error } = cleanName(req.body.name, 40, "The subject name");
+  if (error) return res.status(400).json({ success: false, message: error });
+  if (g.subjects.some((x) => same(x, value))) return res.status(409).json({ success: false, message: `${g.name} already has that subject.` });
+  if (g.subjects.length >= 60) return res.status(400).json({ success: false, message: "At most 60 subjects under one goal." });
+  g.subjects.push(value); await g.save();
+  await audit(req, "subject.create", { targetType: "subject", targetLabel: value, detail: { goal: g.name } });
   res.status(201).json({ success: true });
 }));
 
 router.patch("/subjects", need("subjects", "edit"), wrap(async (req, res) => {
-  const list = await getSubjects();
-  const from = list.find((s) => same(s, req.body.from));
+  const g = await goalOr404(req, res); if (!g) return;
+  const from = g.subjects.find((x) => same(x, req.body.from));
   if (!from) return res.status(404).json({ success: false, message: "Subject not found." });
-  const to = String(req.body.to || "").replace(/\s+/g, " ").trim();
-  const { subjects, error } = cleanSubjects(list.map((s) => (s === from ? to : s)));
+  const { value: to, error } = cleanName(req.body.to, 40, "The subject name");
   if (error) return res.status(400).json({ success: false, message: error });
-  if (subjects.length !== list.length) return res.status(409).json({ success: false, message: "That name is already used by another subject." });
-  await saveSubjects(subjects, req.user.id);
-  // learners and bank questions that used the old name follow the rename
-  await User.updateMany({ subjects: from }, { $set: { "subjects.$[e]": to } }, { arrayFilters: [{ e: from }] });
-  await BankQuestion.updateMany({ subject: from }, { $set: { subject: to } });
-  await audit(req, "subject.rename", { targetType: "subject", targetLabel: from, detail: { to } });
+  if (g.subjects.some((x) => x !== from && same(x, to))) return res.status(409).json({ success: false, message: "That name is already used by another subject under this goal." });
+  g.subjects = g.subjects.map((x) => (x === from ? to : x)); await g.save();
+  // learners of this goal who picked it follow the rename; bank questions follow only if no other goal still uses the old name
+  await User.updateMany({ goalName: g.name, subjects: from }, { $set: { "subjects.$[e]": to } }, { arrayFilters: [{ e: from }] });
+  if (!(await Goal.countDocuments({ _id: { $ne: g._id }, subjects: from }))) await BankQuestion.updateMany({ subject: from }, { $set: { subject: to } });
+  await audit(req, "subject.rename", { targetType: "subject", targetLabel: from, detail: { to, goal: g.name } });
   res.json({ success: true });
 }));
 
 router.delete("/subjects", need("subjects", "delete"), wrap(async (req, res) => {
-  const list = await getSubjects();
-  const name = list.find((s) => same(s, req.query.name));
+  const g = await goalOr404(req, res); if (!g) return;
+  const name = g.subjects.find((x) => same(x, req.query.name));
   if (!name) return res.status(404).json({ success: false, message: "Subject not found." });
-  if (list.length <= 1) return res.status(400).json({ success: false, message: "Keep at least one subject." });
-  const inUse = await BankQuestion.countDocuments({ subject: name });
-  if (inUse) return res.status(400).json({ success: false, message: `${inUse} bank question${inUse > 1 ? "s use" : " uses"} this subject. Move or delete them first.` });
-  await saveSubjects(list.filter((s) => s !== name), req.user.id);   // learners who already picked it keep their tag
-  await audit(req, "subject.delete", { targetType: "subject", targetLabel: name });
+  if (!(await Goal.countDocuments({ _id: { $ne: g._id }, subjects: name }))) {       // still used by another goal? then the bank questions keep a home
+    const inUse = await BankQuestion.countDocuments({ subject: name });
+    if (inUse) return res.status(400).json({ success: false, message: `${inUse} bank question${inUse > 1 ? "s use" : " uses"} this subject. Move or delete them first.` });
+  }
+  g.subjects = g.subjects.filter((x) => x !== name); await g.save();      // learners who already picked it keep their tag
+  await audit(req, "subject.delete", { targetType: "subject", targetLabel: name, detail: { goal: g.name } });
   res.json({ success: true });
 }));
 

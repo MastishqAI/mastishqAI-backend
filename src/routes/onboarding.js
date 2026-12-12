@@ -3,7 +3,8 @@ const { User, Goal } = require("../models");
 const { auth, wrap } = require("../middleware");
 const { lookupPincode } = require("../lib/pincode");
 
-const { getSubjects } = require("../lib/settings");   // the list is editable from the admin panel
+const { getSubjects } = require("../lib/settings");
+const { ensureGoalSubjects } = require("../lib/goalSubjects");   // each goal has its own subjects, editable from the admin panel
 
 router.use(auth);
 
@@ -11,7 +12,14 @@ router.get("/goals", wrap(async (_req, res) => {
   res.json({ success: true, goals: await Goal.find().sort("order") });
 }));
 
-router.get("/subjects", wrap(async (_req, res) => res.json({ success: true, subjects: await getSubjects() })));
+// ?goal=<goal name> gives the subjects under that goal; without it, every goal's subjects together
+router.get("/subjects", wrap(async (req, res) => {
+  const goals = await ensureGoalSubjects();
+  const want = String(req.query.goal || "").trim();
+  const g = want && goals.find((x) => x.name === want);
+  const list = g ? g.subjects : goals.length ? [...new Set(goals.flatMap((x) => x.subjects || []))] : await getSubjects();
+  res.json({ success: true, subjects: list });
+}));
 
 // City / state / country come from the pincode (India Post), never typed by the learner
 router.get("/pincode/:pin", wrap(async (req, res) => {
